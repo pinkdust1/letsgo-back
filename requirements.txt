@@ -1,0 +1,4 @@
+fastapi>=0.110
+uvicorn>=0.29
+python-multipart>=0.0.9   # загрузка файлов (аватар, документы водителей)
+# httpx>=0.27             # только для тестов: python -m unittest -v

@@ -1,0 +1,731 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Let's Go Taxi — админ-панель</title>
+<style>
+  :root {
+    --bg: #050505; --card: #171717; --tile: #242424; --border: #292929;
+    --text: #f5f5f5; --gray: #a3a3a3; --yellow: #ffd000; --green: #22c55e; --red: #ef4444; --blue: #60a5fa;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.45 -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; }
+  button, input, select, textarea { font: inherit; color: inherit; }
+  a { color: var(--yellow); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  h1 { font-size: 22px; margin: 0 0 16px; }
+  h2 { font-size: 16px; margin: 24px 0 12px; }
+  .muted { color: var(--gray); }
+  .small { font-size: 12px; }
+  .hidden { display: none !important; }
+
+  /* Вход */
+  .login { min-height: 100vh; display: grid; place-items: center; padding: 24px; }
+  .login-box { width: 100%; max-width: 340px; background: var(--card); border: 1px solid var(--border);
+    border-radius: 20px; padding: 28px; }
+  .logo { font-weight: 900; font-size: 20px; letter-spacing: .3px; }
+  .logo b { color: #000; background: var(--yellow); padding: 1px 8px; border-radius: 8px; margin-left: 4px; }
+
+  /* Шапка */
+  .top { position: sticky; top: 0; z-index: 20; background: rgba(5,5,5,.92); backdrop-filter: blur(8px);
+    border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 16px; padding: 10px 20px; }
+  .nav { display: flex; gap: 4px; overflow-x: auto; flex: 1; }
+  .nav button { background: none; border: 0; padding: 8px 14px; border-radius: 10px; color: var(--gray);
+    cursor: pointer; white-space: nowrap; }
+  .nav button:hover { color: var(--text); background: var(--card); }
+  .nav button.on { background: var(--yellow); color: #000; font-weight: 600; }
+  .nav .dot { display: inline-block; min-width: 18px; padding: 0 5px; margin-left: 6px; border-radius: 9px;
+    background: var(--red); color: #fff; font-size: 11px; line-height: 18px; text-align: center; }
+  .nav button.on .dot { background: #000; color: var(--yellow); }
+  main { max-width: 1240px; margin: 0 auto; padding: 24px 20px 60px; }
+
+  /* Карточки статистики */
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 12px; }
+  .stat { background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 16px; }
+  .stat.warn { border-color: var(--yellow); }
+  .stat.link { cursor: pointer; }
+  .stat .v { font-size: 28px; font-weight: 800; }
+  .stat .l { color: var(--gray); font-size: 12px; margin-top: 2px; }
+
+  /* Таблицы */
+  .panel { background: var(--card); border: 1px solid var(--border); border-radius: 16px; overflow: hidden; }
+  .scroll { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; }
+  th { text-align: left; font-weight: 500; color: var(--gray); font-size: 12px; padding: 10px 14px;
+    border-bottom: 1px solid var(--border); white-space: nowrap; }
+  td { padding: 10px 14px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  tr:last-child td { border-bottom: 0; }
+  tbody tr:hover { background: #1d1d1d; }
+  .empty { padding: 36px; text-align: center; color: var(--gray); }
+  .nowrap { white-space: nowrap; }
+  .route { max-width: 300px; }
+
+  /* Бейджи */
+  .badge { display: inline-block; padding: 2px 10px; border-radius: 10px; font-size: 12px; font-weight: 600;
+    background: var(--tile); color: var(--gray); white-space: nowrap; }
+  .badge.ok { background: rgba(34,197,94,.15); color: var(--green); }
+  .badge.warn { background: rgba(255,208,0,.15); color: var(--yellow); }
+  .badge.bad { background: rgba(239,68,68,.15); color: var(--red); }
+  .badge.info { background: rgba(96,165,250,.15); color: var(--blue); }
+
+  /* Формы и кнопки */
+  .bar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; align-items: center; }
+  input, select, textarea { background: var(--bg); border: 1px solid var(--border); border-radius: 10px;
+    padding: 8px 12px; outline: none; }
+  input:focus, select:focus, textarea:focus { border-color: var(--yellow); }
+  input[type=checkbox] { width: 18px; height: 18px; accent-color: var(--yellow); padding: 0; }
+  .btn { background: var(--tile); border: 0; border-radius: 10px; padding: 8px 14px; cursor: pointer; }
+  .btn:hover { filter: brightness(1.2); }
+  .btn.y { background: var(--yellow); color: #000; font-weight: 700; }
+  .btn.g { background: var(--green); color: #000; font-weight: 700; }
+  .btn.r { background: rgba(239,68,68,.15); color: var(--red); }
+  .btn.sm { padding: 4px 10px; font-size: 12px; border-radius: 8px; }
+  .btn:disabled { opacity: .5; cursor: default; }
+  .chips { display: flex; gap: 6px; flex-wrap: wrap; }
+  .chip { background: var(--card); border: 1px solid var(--border); color: var(--gray); border-radius: 18px;
+    padding: 5px 12px; cursor: pointer; }
+  .chip.on { background: var(--yellow); border-color: var(--yellow); color: #000; font-weight: 600; }
+  .form { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 14px; padding: 18px; }
+  .field label { display: block; color: var(--gray); font-size: 12px; margin-bottom: 4px; }
+  .field input, .field select { width: 100%; }
+  .row-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+  td input { width: 100%; min-width: 70px; }
+  td input.num { width: 90px; min-width: 0; }
+  .preview { padding: 14px 18px; border-top: 1px solid var(--border); display: flex; gap: 18px;
+    flex-wrap: wrap; align-items: center; }
+  .preview input { width: 80px; }
+
+  /* Модальные окна */
+  .modal { position: fixed; inset: 0; z-index: 50; background: rgba(0,0,0,.7); display: flex;
+    align-items: flex-start; justify-content: center; padding: 40px 16px; overflow-y: auto; }
+  .dialog { width: 100%; max-width: 760px; background: var(--card); border: 1px solid var(--border);
+    border-radius: 20px; padding: 22px; }
+  .dialog h2 { margin-top: 0; }
+  .close { float: right; }
+  .doc { background: var(--bg); border: 1px solid var(--border); border-radius: 14px; padding: 14px; margin-bottom: 12px; }
+  .doc .head { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
+  .doc .actions { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+  .doc .actions input { flex: 1; min-width: 160px; }
+  .viewer { z-index: 60; align-items: center; }
+  .viewer img { max-width: 100%; max-height: 88vh; border-radius: 12px; }
+  .viewer iframe { width: min(900px, 100%); height: 88vh; border: 0; border-radius: 12px; background: #fff; }
+  .kv { display: grid; grid-template-columns: 140px 1fr; gap: 6px 12px; margin-bottom: 16px; }
+  .kv div:nth-child(odd) { color: var(--gray); }
+
+  #toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 100; display: grid; gap: 8px; }
+  .toast { background: #fff; color: #000; padding: 10px 18px; border-radius: 12px; font-weight: 600;
+    box-shadow: 0 6px 24px rgba(0,0,0,.5); }
+  .toast.bad { background: var(--red); color: #fff; }
+
+  @media (max-width: 640px) {
+    .top { padding: 8px 12px; flex-wrap: wrap; } main { padding: 16px 12px 40px; }
+    .kv { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<div id="modal" class="modal hidden"></div>
+<div id="viewer" class="modal viewer hidden"></div>
+<div id="toast"></div>
+
+<script>
+'use strict';
+
+// ============================================================
+// Помощники
+// ============================================================
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+// html`...` экранирует всё, что подставляется через ${}; вложенные html`...` и массивы вставляются как есть.
+class Safe { constructor(s) { this.s = s; } }
+const fmt = v => v instanceof Safe ? v.s : Array.isArray(v) ? v.map(fmt).join('') : esc(v);
+const html = (parts, ...vals) => new Safe(parts.reduce((out, p, i) => out + p + (i < vals.length ? fmt(vals[i]) : ''), ''));
+const put = (el, safe) => { el.innerHTML = fmt(safe); };
+
+const $ = (sel, root = document) => root.querySelector(sel);
+let CUR = '₸';
+const money = n => Number(n || 0).toLocaleString('ru-RU') + '\u00A0' + CUR;
+const fdt = iso => iso ? new Date(iso).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : '—';
+const fdate = iso => iso ? new Date(iso).toLocaleDateString('ru-RU') : '';
+
+function toast(msg, bad = false) {
+  const t = document.createElement('div');
+  t.className = 'toast' + (bad ? ' bad' : '');
+  t.textContent = msg;
+  $('#toast').appendChild(t);
+  setTimeout(() => t.remove(), 3500);
+}
+
+const ORDER_STATUS = {
+  searching: ['Поиск водителя', 'warn'], accepted: ['Водитель едет', 'info'], arrived: ['Водитель на месте', 'info'],
+  in_progress: ['В пути', 'info'], completed: ['Завершён', 'ok'], cancelled: ['Отменён', ''], expired: ['Водитель не найден', 'bad'],
+};
+const DRIVER_STATUS = {
+  not_uploaded: ['Нет документов', ''], on_review: ['На проверке', 'warn'], approved: ['Подтверждён', 'ok'], rejected: ['Отклонён', 'bad'],
+};
+const DOC_TYPE = { id_card: 'Удостоверение личности', license: 'Водительское удостоверение' };
+const FILE_LABEL = { pdf: 'PDF', front: 'Лицевая сторона', back: 'Оборот' };
+const badge = (map, key) => { const [text, tone] = map[key] || [key, '']; return html`<span class="badge ${tone}">${text}</span>`; };
+
+// ============================================================
+// API
+// ============================================================
+let token = sessionStorage.getItem('adm') || '';
+
+async function api(path, { method = 'GET', body, rawResponse = false } = {}) {
+  const res = await fetch('/admin/api' + path, {
+    method,
+    headers: { ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}), 'X-Admin-Token': token },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  if (res.status === 401 && token) { logout(); throw new Error('Сессия истекла. Войдите снова'); }
+  if (rawResponse) {
+    if (!res.ok) throw new Error('Не удалось загрузить файл');
+    return res;
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail || ('Ошибка ' + res.status));
+  return data;
+}
+
+// ============================================================
+// Вход / выход
+// ============================================================
+function showLogin() {
+  stopTimer();
+  put($('#root'), html`
+    <div class="login"><form class="login-box" id="loginForm">
+      <div class="logo">LET'S GO <b>TAXI</b></div>
+      <p class="muted">Админ-панель</p>
+      <div class="field"><label>Пароль</label><input type="password" id="pwd" autocomplete="current-password" autofocus style="width:100%"></div>
+      <p id="loginErr" class="small" style="color:var(--red);min-height:18px;margin:8px 0"></p>
+      <button class="btn y" style="width:100%;padding:11px">Войти</button>
+    </form></div>`);
+  $('#loginForm').addEventListener('submit', async e => {
+    e.preventDefault();
+    try {
+      const r = await fetch('/admin/api/login', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: $('#pwd').value }),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(data.detail || 'Ошибка входа');
+      token = data.token;
+      sessionStorage.setItem('adm', token);
+      showApp();
+    } catch (err) { $('#loginErr').textContent = err.message; }
+  });
+}
+
+function logout() {
+  token = '';
+  sessionStorage.removeItem('adm');
+  closeModal();
+  showLogin();
+}
+
+// ============================================================
+// Каркас приложения и вкладки
+// ============================================================
+const TABS = [
+  ['overview', 'Обзор'], ['orders', 'Заказы'], ['drivers', 'Водители'],
+  ['users', 'Пользователи'], ['pricing', 'Цены и тарифы'], ['promos', 'Промокоды'],
+];
+const state = {
+  tab: sessionStorage.getItem('tab') || 'overview',
+  orderStatus: 'active', orderQ: '', orderLimit: 50,
+  driverStatus: '', userQ: '', userRole: '',
+};
+let timer = null;
+const stopTimer = () => { if (timer) { clearInterval(timer); timer = null; } };
+
+function showApp() {
+  put($('#root'), html`
+    <div class="top">
+      <div class="logo">LET'S GO <b>TAXI</b></div>
+      <nav class="nav">${TABS.map(([id, label]) => html`<button data-act="tab" data-id="${id}" id="tab-${id}">${label}<span class="dot hidden" id="dot-${id}"></span></button>`)}</nav>
+      <button class="btn sm" data-act="logout">Выйти</button>
+    </div>
+    <main id="view"></main>`);
+  setTab(state.tab);
+  stopTimer();
+  timer = setInterval(tick, 5000);
+  updateBadges();
+}
+
+function setTab(id) {
+  state.tab = id;
+  sessionStorage.setItem('tab', id);
+  TABS.forEach(([t]) => $('#tab-' + t)?.classList.toggle('on', t === id));
+  ({ overview: viewOverview, orders: viewOrders, drivers: viewDrivers, users: viewUsers, pricing: viewPricing, promos: viewPromos }[id])();
+}
+
+// Автообновление живых вкладок (не трогаем формы и открытые окна)
+function tick() {
+  if (document.hidden || !token || !$('#modal').classList.contains('hidden')) return;
+  updateBadges();
+  if (state.tab === 'overview') loadOverview();
+  if (state.tab === 'orders') loadOrders();
+  if (state.tab === 'drivers') loadDrivers();
+}
+
+async function updateBadges() {
+  try {
+    const s = await api('/stats');
+    CUR = s.currency;
+    const set = (id, n) => { const d = $('#dot-' + id); if (d) { d.textContent = n; d.classList.toggle('hidden', !n); } };
+    set('orders', s.searching);
+    set('drivers', s.docs_pending);
+  } catch (e) { /* уведомление уже показано в api() */ }
+}
+
+// ============================================================
+// Обзор
+// ============================================================
+function viewOverview() {
+  put($('#view'), html`<h1>Обзор</h1><div class="grid" id="cards"></div><p class="muted small">Обновляется каждые 5 секунд</p>`);
+  loadOverview();
+}
+
+async function loadOverview() {
+  try {
+    const s = await api('/stats');
+    CUR = s.currency;
+    const cards = [
+      ['Ищут водителя сейчас', s.searching, s.searching ? 'warn' : '', 'orders'],
+      ['Заказов в работе', s.in_work],
+      ['Заказов сегодня', s.orders_today],
+      ['Завершено сегодня', s.completed_today],
+      ['Отменено сегодня', s.cancelled_today],
+      ['Выручка сегодня', money(s.revenue_today)],
+      ['Водителей на линии', s.drivers_online],
+      ['Документы на проверке', s.docs_pending, s.docs_pending ? 'warn' : '', 'drivers'],
+      ['Новых пользователей сегодня', s.users_today],
+      ['Всего пользователей', s.users_total],
+    ];
+    const el = $('#cards');
+    if (el) put(el, cards.map(([l, v, tone, go]) =>
+      html`<div class="stat ${tone || ''} ${go ? 'link' : ''}" ${go ? raw(`data-act="tab" data-id="${go}"`) : ''}><div class="v">${v}</div><div class="l">${l}</div></div>`));
+  } catch (e) { toast(e.message, true); }
+}
+const raw = s => new Safe(s);
+
+// ============================================================
+// Заказы
+// ============================================================
+const ORDER_FILTERS = [['active', 'Активные'], ['', 'Все'], ['searching', 'Поиск'], ['in_progress', 'В пути'],
+  ['completed', 'Завершённые'], ['cancelled', 'Отменённые'], ['expired', 'Не найден водитель']];
+
+function viewOrders() {
+  put($('#view'), html`
+    <h1>Заказы</h1>
+    <div class="bar">
+      <div class="chips" id="orderChips"></div>
+      <input id="orderQ" placeholder="Поиск: телефон, имя, адрес, №" value="${state.orderQ}" style="min-width:260px">
+    </div>
+    <div class="panel"><div class="scroll" id="orders"></div></div>
+    <div class="bar" style="margin-top:12px" id="ordersMore"></div>`);
+  drawOrderChips();
+  let t;
+  $('#orderQ').addEventListener('input', e => {
+    clearTimeout(t);
+    t = setTimeout(() => { state.orderQ = e.target.value; state.orderLimit = 50; loadOrders(); }, 300);
+  });
+  loadOrders();
+}
+
+function drawOrderChips() {
+  put($('#orderChips'), ORDER_FILTERS.map(([v, l]) =>
+    html`<button class="chip ${state.orderStatus === v ? 'on' : ''}" data-act="order-filter" data-v="${v}">${l}</button>`));
+}
+
+async function loadOrders() {
+  const box = $('#orders');
+  if (!box) return;
+  try {
+    const qs = new URLSearchParams({ status: state.orderStatus, q: state.orderQ, limit: state.orderLimit });
+    const { total, items } = await api('/orders?' + qs);
+    if (!$('#orders')) return;
+    if (!items.length) { put(box, html`<div class="empty">Заказов нет</div>`); put($('#ordersMore'), html``); return; }
+    put(box, html`<table>
+      <thead><tr><th>№</th><th>Создан</th><th>Пассажир</th><th>Водитель</th><th>Маршрут</th><th>Цена</th><th>Статус</th><th></th></tr></thead>
+      <tbody>${items.map(o => html`<tr>
+        <td class="nowrap">${o.id}</td>
+        <td class="nowrap">${fdt(o.created_at)}</td>
+        <td>${o.passenger}<div class="muted small">${o.passenger_phone}</div></td>
+        <td>${o.driver ? html`${o.driver}<div class="muted small">${o.driver_phone}</div>` : html`<span class="muted">—</span>`}</td>
+        <td class="route">${o.pickup}<div class="muted">→ ${o.dropoff}</div><div class="muted small">${o.distance_km} км · ${o.minutes} мин</div></td>
+        <td class="nowrap"><b>${money(o.final_price)}</b>
+          ${o.discount ? html`<div class="muted small">скидка ${money(o.discount)} (${o.promo_code})</div>` : ''}
+          <div class="muted small">${o.mode === 'fixed' ? 'Быстро · ' + o.tariff : 'Своя цена'}</div></td>
+        <td>${badge(ORDER_STATUS, o.status)}${o.cancelled_by ? html`<div class="muted small">отменил: ${{ passenger: 'пассажир', admin: 'админ', system: 'система' }[o.cancelled_by] || o.cancelled_by}</div>` : ''}
+          ${o.rating ? html`<div class="small">★ ${o.rating}</div>` : ''}</td>
+        <td><div class="row-actions">
+          <a class="btn sm" href="${o.map_url}" target="_blank" rel="noopener">Карта</a>
+          ${['searching', 'accepted', 'arrived', 'in_progress'].includes(o.status) ? html`<button class="btn sm r" data-act="cancel-order" data-id="${o.id}">Отменить</button>` : ''}
+        </div></td></tr>`)}</tbody></table>`);
+    put($('#ordersMore'), total > items.length
+      ? html`<button class="btn" data-act="orders-more">Показать ещё</button><span class="muted small">Показано ${items.length} из ${total}</span>`
+      : html`<span class="muted small">Всего: ${total}</span>`);
+  } catch (e) { toast(e.message, true); }
+}
+
+// ============================================================
+// Водители и документы
+// ============================================================
+const DRIVER_FILTERS = [['', 'Все'], ['on_review', 'На проверке'], ['approved', 'Подтверждённые'], ['rejected', 'Отклонённые'], ['not_uploaded', 'Без документов']];
+
+function viewDrivers() {
+  put($('#view'), html`
+    <h1>Водители</h1>
+    <div class="bar"><div class="chips" id="driverChips"></div></div>
+    <div class="panel"><div class="scroll" id="drivers"></div></div>`);
+  drawDriverChips();
+  loadDrivers();
+}
+
+function drawDriverChips() {
+  put($('#driverChips'), DRIVER_FILTERS.map(([v, l]) =>
+    html`<button class="chip ${state.driverStatus === v ? 'on' : ''}" data-act="driver-filter" data-v="${v}">${l}</button>`));
+}
+
+async function loadDrivers() {
+  const box = $('#drivers');
+  if (!box) return;
+  try {
+    const list = await api('/drivers?status=' + encodeURIComponent(state.driverStatus));
+    if (!$('#drivers')) return;
+    if (!list.length) { put(box, html`<div class="empty">Водителей нет</div>`); return; }
+    put(box, html`<table>
+      <thead><tr><th>Водитель</th><th>Автомобиль</th><th>Статус</th><th>Линия</th><th>Рейтинг</th><th>Поездок</th><th>Регистрация</th><th></th></tr></thead>
+      <tbody>${list.map(d => html`<tr>
+        <td>${d.name}<div class="muted small">${d.phone}</div></td>
+        <td>${d.car || '—'}<div class="muted small">${d.plate_number}</div></td>
+        <td>${badge(DRIVER_STATUS, d.status)}</td>
+        <td>${d.is_online ? html`<span class="badge ok">на линии</span>` : html`<span class="muted">—</span>`}</td>
+        <td>${d.rating ? '★ ' + d.rating : '—'}</td>
+        <td>${d.completed_orders}</td>
+        <td class="nowrap">${fdt(d.created_at)}</td>
+        <td><button class="btn sm ${d.status === 'on_review' ? 'y' : ''}" data-act="open-driver" data-id="${d.user_id}">Документы</button></td>
+      </tr>`)}</tbody></table>`);
+  } catch (e) { toast(e.message, true); }
+}
+
+async function openDriver(uid) {
+  try {
+    const d = await api('/drivers/' + uid);
+    put($('#modal'), html`<div class="dialog">
+      <button class="btn sm close" data-act="close">Закрыть ✕</button>
+      <h2>${d.name}</h2>
+      <div class="kv">
+        <div>Телефон</div><div>${d.phone}</div>
+        <div>Автомобиль</div><div>${d.car || '—'} ${d.plate_number}</div>
+        <div>Статус</div><div>${badge(DRIVER_STATUS, d.status)}</div>
+        ${d.rejection_reason ? html`<div>Причина отказа</div><div>${d.rejection_reason}</div>` : ''}
+      </div>
+      ${d.documents.length ? d.documents.map(doc => html`<div class="doc">
+        <div class="head"><b>${DOC_TYPE[doc.doc_type] || doc.doc_type}</b> ${badge(DRIVER_STATUS, doc.status === 'on_review' ? 'on_review' : doc.status)}
+          <span class="muted small">загружен ${fdt(doc.uploaded_at)}</span></div>
+        <div class="row-actions">${doc.files.map(f => html`<button class="btn sm" data-act="view-file" data-id="${doc.id}" data-f="${f}">${FILE_LABEL[f]}</button>`)}</div>
+        ${doc.comment ? html`<div class="muted small" style="margin-top:8px">Комментарий: ${doc.comment}</div>` : ''}
+        <div class="actions">
+          <input id="c-${doc.id}" placeholder="Комментарий водителю (необязательно)">
+          <button class="btn sm g" data-act="review-doc" data-id="${doc.id}" data-uid="${uid}" data-s="approved">Подтвердить</button>
+          <button class="btn sm r" data-act="review-doc" data-id="${doc.id}" data-uid="${uid}" data-s="rejected">Отклонить</button>
+        </div></div>`) : html`<div class="empty">Документы ещё не загружены</div>`}
+      ${d.documents.length ? html`<h2>Решение по водителю целиком</h2>
+        <div class="bar"><input id="rejReason" placeholder="Причина отказа" style="flex:1;min-width:200px">
+          <button class="btn g" data-act="approve-driver" data-uid="${uid}">Подтвердить всё</button>
+          <button class="btn r" data-act="reject-driver" data-uid="${uid}">Отклонить всё</button></div>` : ''}
+    </div>`);
+    $('#modal').classList.remove('hidden');
+  } catch (e) { toast(e.message, true); }
+}
+
+async function viewFile(docId, field) {
+  try {
+    const res = await api(`/docs/${docId}/${field}`, { rawResponse: true });
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const v = $('#viewer');
+    v.dataset.url = url;
+    v.innerHTML = field === 'pdf' || blob.type === 'application/pdf'
+      ? `<iframe src="${url}"></iframe>` : `<img src="${url}" alt="Документ">`;
+    v.classList.remove('hidden');
+  } catch (e) { toast(e.message, true); }
+}
+
+function closeViewer() {
+  const v = $('#viewer');
+  if (v.dataset.url) URL.revokeObjectURL(v.dataset.url);
+  v.dataset.url = '';
+  v.innerHTML = '';
+  v.classList.add('hidden');
+}
+
+function closeModal() {
+  closeViewer();
+  $('#modal').classList.add('hidden');
+  $('#modal').innerHTML = '';
+}
+
+// ============================================================
+// Пользователи
+// ============================================================
+function viewUsers() {
+  put($('#view'), html`
+    <h1>Пользователи</h1>
+    <div class="bar">
+      <input id="userQ" placeholder="Поиск: телефон или имя" value="${state.userQ}" style="min-width:240px">
+      <select id="userRole">
+        <option value="">Все роли</option>
+        <option value="user" ${state.userRole === 'user' ? 'selected' : ''}>Пассажиры</option>
+        <option value="driver" ${state.userRole === 'driver' ? 'selected' : ''}>Водители</option>
+      </select>
+    </div>
+    <div class="panel"><div class="scroll" id="users"></div></div>`);
+  let t;
+  $('#userQ').addEventListener('input', e => { clearTimeout(t); t = setTimeout(() => { state.userQ = e.target.value; loadUsers(); }, 300); });
+  $('#userRole').addEventListener('change', e => { state.userRole = e.target.value; loadUsers(); });
+  loadUsers();
+}
+
+async function loadUsers() {
+  try {
+    const qs = new URLSearchParams({ q: state.userQ, role: state.userRole });
+    const list = await api('/users?' + qs);
+    const box = $('#users');
+    if (!box) return;
+    if (!list.length) { put(box, html`<div class="empty">Никого не найдено</div>`); return; }
+    put(box, html`<table>
+      <thead><tr><th>Имя</th><th>Телефон</th><th>Роль</th><th>Заказов</th><th>Регистрация</th><th>Статус</th><th></th></tr></thead>
+      <tbody>${list.map(u => html`<tr>
+        <td>${u.name}</td>
+        <td class="nowrap">${u.phone}</td>
+        <td>${u.role === 'driver' ? html`<span class="badge warn">Водитель</span> ${u.driver_status ? badge(DRIVER_STATUS, u.driver_status) : ''}` : html`<span class="badge">Пассажир</span>`}</td>
+        <td>${u.orders}</td>
+        <td class="nowrap">${fdt(u.created_at)}</td>
+        <td>${u.is_active ? html`<span class="badge ok">активен</span>` : html`<span class="badge bad">заблокирован</span>`}</td>
+        <td><div class="row-actions">
+          ${u.role === 'driver' ? html`<button class="btn sm" data-act="open-driver" data-id="${u.id}">Документы</button>` : ''}
+          <button class="btn sm ${u.is_active ? 'r' : 'g'}" data-act="block-user" data-id="${u.id}" data-b="${u.is_active ? 1 : 0}" data-name="${u.name}">${u.is_active ? 'Заблокировать' : 'Разблокировать'}</button>
+        </div></td></tr>`)}</tbody></table>`);
+  } catch (e) { toast(e.message, true); }
+}
+
+// ============================================================
+// Цены и тарифы
+// ============================================================
+const FARE_FIELDS = [
+  ['base_fare', 'Посадка, ₸'], ['per_km', 'За километр, ₸'], ['per_minute', 'За минуту, ₸'],
+  ['min_fare', 'Минимальная цена, ₸'], ['round_step', 'Шаг округления, ₸'],
+  ['offer_recommended_ratio', '«Своя цена»: рекомендуемая (доля от фикс.)'],
+  ['offer_min_ratio', '«Своя цена»: минимум (доля)'], ['offer_max_ratio', '«Своя цена»: максимум (доля)'],
+  ['offer_price_step', 'Шаг кнопок «− / +», ₸'], ['search_hint_after_s', 'Подсказка «повысьте цену» через, с'],
+  ['search_timeout_s', 'Поиск водителя не дольше, с'], ['currency', 'Валюта'],
+];
+let pricing = null;
+
+async function viewPricing() {
+  put($('#view'), html`<h1>Цены и тарифы</h1><div class="empty">Загрузка…</div>`);
+  try { pricing = await api('/pricing'); } catch (e) { toast(e.message, true); return; }
+  const f = pricing.fare;
+  put($('#view'), html`
+    <h1>Цены и тарифы</h1>
+    <p class="muted">Цена = посадка + км × ставка + минуты × ставка, не меньше минимальной, округляется до шага и умножается на множитель тарифа.
+      Изменения сразу применяются ко всем новым заказам — обновлять приложение не нужно.</p>
+    <h2>Цена поездки</h2>
+    <div class="panel">
+      <div class="form">${FARE_FIELDS.map(([k, label]) => html`<div class="field"><label>${label}</label>
+        <input id="fare-${k}" data-fare="${k}" value="${f[k]}" ${k === 'currency' ? '' : raw('inputmode="decimal"')}></div>`)}</div>
+      <div class="preview">
+        <b>Пример:</b>
+        <span><input id="pv-km" value="4.8"> км</span><span><input id="pv-min" value="12"> мин</span>
+        <span id="pv-out" class="muted"></span>
+      </div>
+      <div style="padding:0 18px 18px"><button class="btn y" data-act="save-fare">Сохранить цены</button></div>
+    </div>
+    <h2>Тарифы</h2>
+    <div class="panel"><div class="scroll"><table>
+      <thead><tr><th>Код</th><th>Название</th><th>Описание</th><th>Мест</th><th>Множитель</th><th>Порядок</th><th>Показывать</th><th></th></tr></thead>
+      <tbody>${pricing.tariffs.map(t => tariffRow(t))}${tariffRow({ code: '', title: '', description: '', seats: 4, multiplier: 1, sort_order: pricing.tariffs.length + 1, is_active: 1 }, true)}</tbody>
+    </table></div></div>
+    <p class="muted small">Нижняя строка — новый тариф. Код: латиница, цифры, «-» и «_»; по нему тариф знает приложение (prime, elite, grand). Скрытый тариф пропадает из выбора, но старые заказы остаются.</p>`);
+  ['#pv-km', '#pv-min'].forEach(s => $(s).addEventListener('input', drawPreview));
+  $('#view').oninput = e => { if (e.target.dataset.fare) drawPreview(); };  // свойство, а не addEventListener: не копятся обработчики
+  drawPreview();
+}
+
+const tariffRow = (t, isNew = false) => html`<tr data-tariff="${isNew ? 'new' : t.code}">
+  <td>${isNew ? html`<input class="t-code" placeholder="business">` : html`<b>${t.code}</b>`}</td>
+  <td><input class="t-title" value="${t.title}"></td>
+  <td><input class="t-desc" value="${t.description}"></td>
+  <td><input class="num t-seats" value="${t.seats}"></td>
+  <td><input class="num t-mult" value="${t.multiplier}"></td>
+  <td><input class="num t-sort" value="${t.sort_order}"></td>
+  <td><input type="checkbox" class="t-active" ${t.is_active ? raw('checked') : ''}></td>
+  <td><button class="btn sm y" data-act="save-tariff">${isNew ? 'Добавить' : 'Сохранить'}</button></td></tr>`;
+
+// Расчёт цены в браузере — те же формулы, что на сервере и в приложении
+const roundPrice = (v, step) => Math.floor(v / Math.max(1, step) + 0.5) * Math.max(1, step);
+function drawPreview() {
+  const g = k => parseFloat(String($('#fare-' + k).value).replace(',', '.')) || 0;
+  const km = parseFloat($('#pv-km').value.replace(',', '.')) || 0;
+  const min = Math.max(1, Math.ceil(parseFloat($('#pv-min').value.replace(',', '.')) || 0));
+  const step = g('round_step');
+  const fixed = Math.max(g('min_fare'), roundPrice(g('base_fare') + g('per_km') * km + g('per_minute') * min, step));
+  const cur = $('#fare-currency').value || '₸';
+  const m = n => Number(n).toLocaleString('ru-RU') + '\u00A0' + cur;
+  const tariffs = pricing.tariffs.filter(t => t.is_active).map(t => `${t.title} ${m(roundPrice(fixed * t.multiplier, step))}`).join(' · ');
+  $('#pv-out').textContent = `Быстро: ${m(fixed)} (${tariffs}). Своя цена: рекомендуем ${m(roundPrice(fixed * g('offer_recommended_ratio'), step))}, `
+    + `от ${m(roundPrice(fixed * g('offer_min_ratio'), step))} до ${m(roundPrice(fixed * g('offer_max_ratio'), step))}`;
+}
+
+// ============================================================
+// Промокоды
+// ============================================================
+async function viewPromos() {
+  put($('#view'), html`<h1>Промокоды</h1><div class="empty">Загрузка…</div>`);
+  let list;
+  try { list = await api('/promos'); } catch (e) { toast(e.message, true); return; }
+  put($('#view'), html`
+    <h1>Промокоды</h1>
+    <div class="panel"><div class="scroll">${list.length ? html`<table>
+      <thead><tr><th>Код</th><th>Описание</th><th>Скидка</th><th>Условия</th><th>Активаций</th><th>Статус</th><th></th></tr></thead>
+      <tbody>${list.map(p => html`<tr>
+        <td><b>${p.code}</b></td><td>${p.description}</td>
+        <td class="nowrap">${[p.discount_percent ? p.discount_percent + '%' : '', p.discount_amount ? money(p.discount_amount) : ''].filter(Boolean).join(' + ')}</td>
+        <td class="small muted">${[p.first_ride_only ? 'только первая поездка' : '', p.valid_until ? 'до ' + fdate(p.valid_until) : '', p.max_uses ? 'лимит ' + p.max_uses : ''].filter(Boolean).join(', ') || '—'}</td>
+        <td>${p.activations}</td>
+        <td>${p.is_active ? html`<span class="badge ok">действует</span>` : html`<span class="badge">выключен</span>`}</td>
+        <td><div class="row-actions">
+          <button class="btn sm" data-act="toggle-promo" data-code="${p.code}">${p.is_active ? 'Выключить' : 'Включить'}</button>
+          <button class="btn sm r" data-act="delete-promo" data-code="${p.code}">Удалить</button></div></td></tr>`)}</tbody></table>` : html`<div class="empty">Промокодов пока нет</div>`}</div></div>
+    <h2>Новый промокод</h2>
+    <div class="panel"><div class="form">
+      <div class="field"><label>Код</label><input id="p-code" placeholder="SUMMER20" style="text-transform:uppercase"></div>
+      <div class="field"><label>Описание (видит пользователь)</label><input id="p-desc" placeholder="Скидка 20% на поездку"></div>
+      <div class="field"><label>Скидка, %</label><input id="p-pct" value="0"></div>
+      <div class="field"><label>Скидка, ₸</label><input id="p-amt" value="0"></div>
+      <div class="field"><label>Действует до</label><input id="p-until" type="date"></div>
+      <div class="field"><label>Лимит активаций</label><input id="p-max" placeholder="без лимита"></div>
+      <div class="field"><label>Только на первую поездку</label><input id="p-first" type="checkbox"></div>
+    </div><div style="padding:0 18px 18px"><button class="btn y" data-act="save-promo">Создать</button></div></div>`);
+}
+
+// ============================================================
+// Действия (одна точка входа для всех кнопок: data-act)
+// ============================================================
+const num = (v, def = 0) => { const n = parseFloat(String(v).replace(',', '.')); return Number.isFinite(n) ? n : def; };
+
+const actions = {
+  tab: el => setTab(el.dataset.id),
+  logout: () => logout(),
+  close: () => closeModal(),
+
+  'order-filter': el => { state.orderStatus = el.dataset.v; state.orderLimit = 50; drawOrderChips(); loadOrders(); },
+  'orders-more': () => { state.orderLimit += 50; loadOrders(); },
+  'cancel-order': async el => {
+    if (!confirm('Отменить заказ №' + el.dataset.id + '?')) return;
+    await api(`/orders/${el.dataset.id}/cancel`, { method: 'POST' });
+    toast('Заказ отменён'); loadOrders(); updateBadges();
+  },
+
+  'driver-filter': el => { state.driverStatus = el.dataset.v; drawDriverChips(); loadDrivers(); },
+  'open-driver': el => openDriver(el.dataset.id),
+  'view-file': el => viewFile(el.dataset.id, el.dataset.f),
+  'review-doc': async el => {
+    const comment = $('#c-' + el.dataset.id).value.trim();
+    if (el.dataset.s === 'rejected' && !comment && !confirm('Отклонить без комментария? Водитель не узнает причину.')) return;
+    const r = await api(`/docs/${el.dataset.id}/review`, { method: 'POST', body: { status: el.dataset.s, comment } });
+    toast('Статус водителя: ' + (DRIVER_STATUS[r.driver_status] || [r.driver_status])[0]);
+    openDriver(el.dataset.uid); loadDrivers(); updateBadges();
+  },
+  'approve-driver': async el => {
+    const r = await api(`/drivers/${el.dataset.uid}/approve`, { method: 'POST' });
+    toast('Водитель подтверждён'); openDriver(el.dataset.uid); loadDrivers(); updateBadges();
+  },
+  'reject-driver': async el => {
+    const reason = $('#rejReason').value.trim();
+    await api(`/drivers/${el.dataset.uid}/reject`, { method: 'POST', body: { reason } });
+    toast('Документы отклонены'); openDriver(el.dataset.uid); loadDrivers(); updateBadges();
+  },
+
+  'block-user': async el => {
+    const block = el.dataset.b === '1';
+    if (block && !confirm(`Заблокировать «${el.dataset.name}»? Он потеряет доступ к приложению.`)) return;
+    await api(`/users/${el.dataset.id}/block`, { method: 'POST', body: { blocked: block } });
+    toast(block ? 'Пользователь заблокирован' : 'Пользователь разблокирован'); loadUsers();
+  },
+
+  'save-fare': async () => {
+    const body = {};
+    document.querySelectorAll('[data-fare]').forEach(i => { body[i.dataset.fare] = i.dataset.fare === 'currency' ? i.value : num(i.value); });
+    pricing.fare = await api('/pricing/fare', { method: 'PUT', body });
+    CUR = pricing.fare.currency;
+    toast('Цены сохранены'); drawPreview();
+  },
+  'save-tariff': async el => {
+    const row = el.closest('tr');
+    const isNew = row.dataset.tariff === 'new';
+    const code = isNew ? row.querySelector('.t-code').value.trim().toLowerCase() : row.dataset.tariff;
+    if (!code) { toast('Укажите код тарифа', true); return; }
+    await api('/tariffs/' + encodeURIComponent(code), { method: 'PUT', body: {
+      title: row.querySelector('.t-title').value.trim(),
+      description: row.querySelector('.t-desc').value.trim(),
+      seats: Math.round(num(row.querySelector('.t-seats').value, 4)),
+      multiplier: num(row.querySelector('.t-mult').value, 1),
+      sort_order: Math.round(num(row.querySelector('.t-sort').value, 0)),
+      is_active: row.querySelector('.t-active').checked,
+    } });
+    toast('Тариф сохранён'); viewPricing();
+  },
+
+  'save-promo': async () => {
+    const code = $('#p-code').value.trim().toUpperCase();
+    if (!code) { toast('Укажите код', true); return; }
+    await api('/promos/' + encodeURIComponent(code), { method: 'PUT', body: {
+      description: $('#p-desc').value.trim(),
+      discount_percent: Math.round(num($('#p-pct').value)),
+      discount_amount: Math.round(num($('#p-amt').value)),
+      first_ride_only: $('#p-first').checked,
+      valid_until: $('#p-until').value || null,
+      max_uses: $('#p-max').value.trim() ? Math.round(num($('#p-max').value)) : null,
+    } });
+    toast('Промокод сохранён'); viewPromos();
+  },
+  'toggle-promo': async el => { await api(`/promos/${encodeURIComponent(el.dataset.code)}/toggle`, { method: 'POST' }); viewPromos(); },
+  'delete-promo': async el => {
+    if (!confirm('Удалить промокод ' + el.dataset.code + '? Он пропадёт и у пользователей, активировавших его.')) return;
+    await api('/promos/' + encodeURIComponent(el.dataset.code), { method: 'DELETE' });
+    toast('Промокод удалён'); viewPromos();
+  },
+};
+
+document.addEventListener('click', async e => {
+  if (e.target === $('#viewer')) { closeViewer(); return; }
+  if (e.target === $('#modal')) { closeModal(); return; }
+  const el = e.target.closest('[data-act]');
+  if (!el || !actions[el.dataset.act]) return;
+  e.preventDefault();
+  el.disabled = true;
+  try { await actions[el.dataset.act](el); }
+  catch (err) { toast(err.message, true); }
+  finally { el.disabled = false; }
+});
+
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Escape') return;
+  if (!$('#viewer').classList.contains('hidden')) closeViewer(); else closeModal();
+});
+
+// ============================================================
+// Старт
+// ============================================================
+if (token) { showApp(); } else { showLogin(); }
+</script>
+</body>
+</html>
