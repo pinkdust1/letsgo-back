@@ -50,6 +50,12 @@ OTP_COOLDOWN_S = int(os.environ.get("OTP_COOLDOWN_S", 0 if DEMO_MODE else 60))
 OTP_MAX_PER_HOUR = int(os.environ.get("OTP_MAX_PER_HOUR", 5))
 OTP_MAX_ATTEMPTS = int(os.environ.get("OTP_MAX_ATTEMPTS", 5))
 
+# Тестовый номер для модераторов Google Play (поле «App access»): для него код всегда REVIEW_CODE, SMS не шлётся.
+# Задаётся двумя переменными окружения: REVIEW_PHONE=+77000000000 REVIEW_CODE=123456 (6 цифр).
+# Для остальных номеров ничего не меняется. После проверки уберите переменные и перезапустите сервис.
+REVIEW_PHONE_RAW = os.environ.get("REVIEW_PHONE", "").strip()
+REVIEW_CODE = os.environ.get("REVIEW_CODE", "").strip()
+
 MAX_UPLOAD = 10 * 1024 * 1024  # «до 10 МБ», как в приложении
 TZ_OFFSET_H = int(os.environ.get("TZ_OFFSET_HOURS", 5))  # Алматы: UTC+5 (для «сегодня» в статистике)
 
@@ -296,6 +302,11 @@ def normalize_phone(raw):
     return "+" + d
 
 
+REVIEW_PHONE = normalize_phone(REVIEW_PHONE_RAW) if (REVIEW_PHONE_RAW and re.fullmatch(r"\d{6}", REVIEW_CODE)) else None
+if REVIEW_PHONE:
+    print(f"  [auth] Тестовый номер для проверки Google Play: {REVIEW_PHONE} (код фиксированный). После проверки отключите!\n")
+
+
 def need_phone(raw):
     phone = normalize_phone(raw)
     if not phone:
@@ -527,6 +538,28 @@ def root():
     return RedirectResponse("/admin")
 
 
+WEB_DIR = BASE_DIR / "web"  # сюда кладутся privacy.html и delete-account.html (нужны для Google Play)
+
+
+def web_page(name):
+    p = WEB_DIR / name
+    if not p.is_file():
+        raise err(404, "not_found", "Страница не найдена")
+    return FileResponse(p, headers={"Cache-Control": "public, max-age=300"})
+
+
+@app.get("/privacy", include_in_schema=False)
+@app.get("/privacy.html", include_in_schema=False)
+def privacy_page():
+    return web_page("privacy.html")
+
+
+@app.get("/delete-account", include_in_schema=False)
+@app.get("/delete-account.html", include_in_schema=False)
+def delete_account_page():
+    return web_page("delete-account.html")
+
+
 @app.get("/admin", include_in_schema=False)
 def admin_page():
     return FileResponse(BASE_DIR / "index.html", headers={"Cache-Control": "no-store"})
@@ -593,23 +626,29 @@ def request_code(body: PhoneIn):
     """Отправить код. Один вход и для регистрации, и для логина."""
     phone = need_phone(body.phone)
     t = now()
+    is_review = bool(REVIEW_PHONE) and phone == REVIEW_PHONE
     with tx() as c:
         last = one(c, "SELECT created_at FROM login_codes WHERE phone=? ORDER BY id DESC LIMIT 1", phone)
-        if last and t - last["created_at"] < OTP_COOLDOWN_S:
+        if last and not is_review and t - last["created_at"] < OTP_COOLDOWN_S:
             wait = OTP_COOLDOWN_S - (t - last["created_at"])
             raise HTTPException(429, {"error": "too_many_requests", "detail": f"Повторить можно через {wait} с",
                                       "retry_after": wait})
         recent = c.execute(
             "SELECT COUNT(*) FROM login_codes WHERE phone=? AND created_at>?", (phone, t - 3600)
         ).fetchone()[0]
-        if recent >= OTP_MAX_PER_HOUR:
+        if recent >= OTP_MAX_PER_HOUR and not is_review:
             raise err(429, "too_many_requests", "Слишком много запросов кода. Попробуйте позже")
-        code = DEMO_CODE if DEMO_MODE else f"{secrets.randbelow(10 ** 6):06d}"
+        if DEMO_MODE:
+            code = DEMO_CODE
+        elif is_review:
+            code = REVIEW_CODE
+        else:
+            code = f"{secrets.randbelow(10 ** 6):06d}"
         c.execute(
             "INSERT INTO login_codes (phone, code_hash, created_at, expires_at) VALUES (?,?,?,?)",
             (phone, hash_code(phone, code), t, t + OTP_TTL_S),
         )
-    if not DEMO_MODE:
+    if not DEMO_MODE and not is_review:
         send_sms(phone, f"Let's Go Taxi: код {code}. Никому его не сообщайте.")
     return {"sent": True, "resend_in": OTP_COOLDOWN_S, "expires_in": OTP_TTL_S}
 
@@ -710,6 +749,90 @@ def delete_avatar(user=Depends(auth_user)):
         remove_file(AVATAR_DIR, user["avatar"])
         c.execute("UPDATE users SET avatar='' WHERE id=?", (user["id"],))
         return user_out(c, one(c, "SELECT * FROM users WHERE id=?", user["id"]))
+
+
+def erase_user(c, user_id):
+    """Удаляет персональные данные пользователя (требование Google Play и закона о персональных данных).
+    Сама строка users остаётся, но обезличенная и заблокированная: на неё ссылаются заказы (история поездок
+    нужна для учёта и защиты от мошенничества). Телефон освобождается: тот же номер можно зарегистрировать заново.
+    Возвращает (файл аватара, список файлов документов): их удаляют после коммита."""
+    expire_stale(c, get_fare(c))
+    if one(c, f"SELECT id FROM orders WHERE passenger_id=? AND status IN {ACTIVE_SQL}", user_id) or one(
+        c, f"SELECT id FROM orders WHERE driver_id=? AND status IN {IN_WORK_SQL}", user_id
+    ):
+        raise err(409, "active_order_exists", "Сначала завершите или отмените текущий заказ")
+    u = one(c, "SELECT * FROM users WHERE id=?", user_id)
+    doc_files = [
+        f for r in many(c, "SELECT pdf, front, back FROM driver_docs WHERE user_id=?", user_id)
+        for f in (r["pdf"], r["front"], r["back"]) if f
+    ]
+    c.execute("DELETE FROM tokens WHERE user_id=?", (user_id,))
+    c.execute("DELETE FROM driver_docs WHERE user_id=?", (user_id,))
+    c.execute("DELETE FROM user_promos WHERE user_id=?", (user_id,))
+    c.execute("DELETE FROM drivers WHERE user_id=?", (user_id,))
+    c.execute("DELETE FROM login_codes WHERE phone=?", (u["phone"],))
+    c.execute(
+        "UPDATE users SET phone=?, first_name='Удалённый аккаунт', last_name='', avatar='', is_active=0 WHERE id=?",
+        (f"deleted-{user_id}", user_id),
+    )
+    return u["avatar"], doc_files
+
+
+def drop_files(avatar, doc_files):
+    remove_file(AVATAR_DIR, avatar)
+    for name in doc_files:
+        remove_file(DOCS_DIR, name)
+
+
+@app.delete("/api/me")
+def delete_me(user=Depends(auth_user)):
+    """Удалить свой аккаунт и связанные данные (кнопка «Удалить аккаунт» в профиле)."""
+    with tx() as c:
+        avatar, doc_files = erase_user(c, user["id"])
+    drop_files(avatar, doc_files)
+    return Response(status_code=204)
+
+
+class DeleteWithCodeIn(BaseModel):
+    phone: str
+    code: str
+
+
+@app.post("/api/auth/delete-account")
+def delete_account_with_code(body: DeleteWithCodeIn):
+    """Удаление аккаунта через сайт (страница /delete-account.html), когда приложения уже нет на телефоне.
+    Подтверждение — тот же код из SMS: сначала POST /api/auth/request-code, затем этот метод."""
+    phone = need_phone(body.phone)
+    code = body.code.strip()
+    if not re.fullmatch(r"\d{6}", code):
+        raise err(400, "invalid_code", "Код состоит из 6 цифр")
+    t = now()
+    problem, files = None, (None, [])
+    with tx() as c:
+        rec = one(
+            c, "SELECT * FROM login_codes WHERE phone=? AND consumed=0 AND expires_at>? ORDER BY id DESC LIMIT 1",
+            phone, t,
+        )
+        if not rec or rec["attempts"] >= OTP_MAX_ATTEMPTS:
+            problem = (400, "invalid_code", "Неверный или просроченный код")
+        else:
+            c.execute("UPDATE login_codes SET attempts = attempts + 1 WHERE id=?", (rec["id"],))
+            if not hmac.compare_digest(rec["code_hash"], hash_code(phone, code)):
+                problem = (400, "invalid_code", "Неверный или просроченный код")
+            else:
+                user = one(c, "SELECT * FROM users WHERE phone=?", phone)
+                if user is None:
+                    problem = (404, "not_found", "Аккаунт с таким номером не найден")
+                else:
+                    try:
+                        files = erase_user(c, user["id"])
+                    except HTTPException as e:  # например, есть активный заказ: попытка сохраняется, код ещё жив
+                        d = e.detail if isinstance(e.detail, dict) else {"error": "error", "detail": str(e.detail)}
+                        problem = (e.status_code, d["error"], d["detail"])
+    if problem:
+        raise err(*problem)
+    drop_files(*files)
+    return Response(status_code=204)
 
 
 @app.post("/api/me/become-driver")
