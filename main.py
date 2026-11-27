@@ -306,6 +306,26 @@ REVIEW_PHONE = normalize_phone(REVIEW_PHONE_RAW) if (REVIEW_PHONE_RAW and re.ful
 if REVIEW_PHONE:
     print(f"  [auth] Тестовый номер для проверки Google Play: {REVIEW_PHONE} (код фиксированный). После проверки отключите!\n")
 
+# Два постоянных тестовых аккаунта для модераторов Google Play: номер вводится как 10 цифр, код всегда TEST_CODE,
+# SMS не отправляется. Аккаунты создаются сами (при старте и при входе). Выключить: TEST_ACCOUNTS=0.
+TEST_CODE = "123456"
+TEST_ACCOUNTS = {  # телефон -> (роль, имя, фамилия)
+    "+77000000001": ("user", "Тест", "Пассажир"),    # вводится как 7000000001
+    "+77000000002": ("driver", "Тест", "Водитель"),  # вводится как 7000000002
+} if env_bool("TEST_ACCOUNTS", True) else {}
+if TEST_ACCOUNTS:
+    print(f"  [auth] Тестовые аккаунты Google Play включены: {', '.join(TEST_ACCOUNTS)} (код {TEST_CODE}). "
+          "Отключить: TEST_ACCOUNTS=0\n")
+
+
+def fixed_code(phone):
+    """Фиксированный код для тестовых номеров (без SMS) или None."""
+    if phone in TEST_ACCOUNTS:
+        return TEST_CODE
+    if REVIEW_PHONE and phone == REVIEW_PHONE:
+        return REVIEW_CODE
+    return None
+
 
 def need_phone(raw):
     phone = normalize_phone(raw)
@@ -620,13 +640,41 @@ def ensure_driver_row(c, user_id):
     c.execute("INSERT OR IGNORE INTO drivers (user_id, created_at) VALUES (?, ?)", (user_id, now()))
 
 
+def ensure_test_account(c, phone):
+    """Создаёт тестовый аккаунт, если его нет (водитель сразу подтверждён, с машиной). Возвращает строку users."""
+    role, first, last = TEST_ACCOUNTS[phone]
+    u = one(c, "SELECT * FROM users WHERE phone=?", phone)
+    if not u:
+        cur = c.execute("INSERT INTO users (phone, first_name, last_name, role, created_at) VALUES (?,?,?,?,?)",
+                        (phone, first, last, role, now()))
+        u = one(c, "SELECT * FROM users WHERE id=?", cur.lastrowid)
+    if u["role"] == "driver":
+        ensure_driver_row(c, u["id"])
+        c.execute(
+            "UPDATE drivers SET status='approved', car_brand=COALESCE(NULLIF(car_brand,''),'Toyota'), "
+            "car_model=COALESCE(NULLIF(car_model,''),'Camry'), car_color=COALESCE(NULLIF(car_color,''),'Белый'), "
+            "plate_number=COALESCE(NULLIF(plate_number,''),'000TST01') WHERE user_id=?", (u["id"],))
+    return u
+
+
+def is_test_phone(phone):
+    return phone in TEST_ACCOUNTS
+
+
+if TEST_ACCOUNTS:
+    with tx() as _c:
+        for _phone in TEST_ACCOUNTS:
+            ensure_test_account(_c, _phone)
+
+
 # ---------- вход по коду ----------
 @app.post("/api/auth/request-code")
 def request_code(body: PhoneIn):
     """Отправить код. Один вход и для регистрации, и для логина."""
     phone = need_phone(body.phone)
     t = now()
-    is_review = bool(REVIEW_PHONE) and phone == REVIEW_PHONE
+    fixed = fixed_code(phone)
+    is_review = fixed is not None
     with tx() as c:
         last = one(c, "SELECT created_at FROM login_codes WHERE phone=? ORDER BY id DESC LIMIT 1", phone)
         if last and not is_review and t - last["created_at"] < OTP_COOLDOWN_S:
@@ -638,10 +686,10 @@ def request_code(body: PhoneIn):
         ).fetchone()[0]
         if recent >= OTP_MAX_PER_HOUR and not is_review:
             raise err(429, "too_many_requests", "Слишком много запросов кода. Попробуйте позже")
-        if DEMO_MODE:
+        if is_review:
+            code = fixed
+        elif DEMO_MODE:
             code = DEMO_CODE
-        elif is_review:
-            code = REVIEW_CODE
         else:
             code = f"{secrets.randbelow(10 ** 6):06d}"
         c.execute(
@@ -663,20 +711,28 @@ def verify_code(body: VerifyIn):
         raise err(400, "invalid_code", "Код состоит из 6 цифр")
     t = now()
     problem, result, created = None, None, False
+    # Тестовые номера: верный фиксированный код подходит всегда (даже без request-code, без лимита попыток)
+    fixed = fixed_code(phone)
+    bypass = bool(fixed) and hmac.compare_digest(fixed, code)
     with tx() as c:
         rec = one(
             c, "SELECT * FROM login_codes WHERE phone=? AND consumed=0 AND expires_at>? ORDER BY id DESC LIMIT 1",
             phone, t,
         )
-        if not rec or rec["attempts"] >= OTP_MAX_ATTEMPTS:
+        if not bypass and (not rec or rec["attempts"] >= OTP_MAX_ATTEMPTS):
             problem = (400, "invalid_code", "Неверный или просроченный код")
         else:
-            c.execute("UPDATE login_codes SET attempts = attempts + 1 WHERE id=?", (rec["id"],))
-            if not hmac.compare_digest(rec["code_hash"], hash_code(phone, code)):
+            ok = True
+            if not bypass:
+                c.execute("UPDATE login_codes SET attempts = attempts + 1 WHERE id=?", (rec["id"],))
+                ok = hmac.compare_digest(rec["code_hash"], hash_code(phone, code))
+            if not ok:
                 problem = (400, "invalid_code", "Неверный или просроченный код")
             else:
                 user = one(c, "SELECT * FROM users WHERE phone=?", phone)
-                if user is None:
+                if user is None and phone in TEST_ACCOUNTS:
+                    user = ensure_test_account(c, phone)  # тестовый аккаунт без регистрации (имя не нужно)
+                elif user is None:
                     first = body.first_name.strip()
                     if len(first) < 2:  # isValidName в приложении
                         problem = (400, "name_required", "Для регистрации укажите имя")
@@ -693,7 +749,8 @@ def verify_code(body: VerifyIn):
                 elif not user["is_active"]:
                     problem = (403, "account_blocked", "Аккаунт заблокирован. Обратитесь в поддержку")
                 if not problem:
-                    c.execute("UPDATE login_codes SET consumed=1 WHERE id=?", (rec["id"],))
+                    if rec:
+                        c.execute("UPDATE login_codes SET consumed=1 WHERE id=?", (rec["id"],))
                     token = secrets.token_urlsafe(32)
                     c.execute("INSERT INTO tokens (token, user_id, created_at) VALUES (?,?,?)", (token, user["id"], t))
                     result = {"token": token, "is_new": created, "user": user_out(c, user)}
@@ -866,6 +923,9 @@ def update_driver_profile(body: CarIn, user=Depends(driver_user)):
 
 def refresh_driver_status(c, user_id):
     """Статус водителя выводится из статусов документов (как DocStatus в приложении + rejected)."""
+    u = one(c, "SELECT phone FROM users WHERE id=?", user_id)
+    if u and u["phone"] in TEST_ACCOUNTS and TEST_ACCOUNTS[u["phone"]][0] == "driver":
+        return "approved"  # тестовый водитель для Google Play остаётся подтверждённым без документов
     by = {d["doc_type"]: d["status"] for d in many(c, "SELECT doc_type, status FROM driver_docs WHERE user_id=?", user_id)}
     if "rejected" in by.values():
         st = "rejected"
@@ -1261,11 +1321,14 @@ def available_orders(user=Depends(driver_user)):
         if not d or d["status"] != "approved":
             raise err(403, "not_approved", "Документы ещё не подтверждены")
         expire_stale(c, fare)
+        # Тестовый водитель видит только заказы тестовых пассажиров, реальные водители — только реальных
+        test_ph = tuple(TEST_ACCOUNTS)
         rows = many(
             c,
             "SELECT o.*, u.first_name AS passenger_name FROM orders o JOIN users u ON u.id = o.passenger_id "
-            "WHERE o.status='searching' AND o.passenger_id != ? ORDER BY o.search_started_at DESC LIMIT 50",
-            user["id"],
+            f"WHERE o.status='searching' AND o.passenger_id != ? AND (u.phone IN ({','.join('?' * len(test_ph))})) = ? "
+            "ORDER BY o.search_started_at DESC LIMIT 50",
+            user["id"], *test_ph, 1 if is_test_phone(user["phone"]) else 0,
         )
         out = []
         for o in rows:
@@ -1332,6 +1395,9 @@ def driver_action(oid: int, action: str, user=Depends(driver_user)):
                 raise err(409, "order_unavailable", "Заказ уже недоступен")
             if o["passenger_id"] == user["id"]:
                 raise err(400, "own_order", "Нельзя принять собственный заказ")
+            pp = one(c, "SELECT phone FROM users WHERE id=?", o["passenger_id"])
+            if is_test_phone(pp["phone"]) != is_test_phone(user["phone"]):
+                raise err(409, "order_unavailable", "Заказ уже недоступен")
             try:
                 c.execute("UPDATE orders SET driver_id=?, status='accepted', accepted_at=?, updated_at=? WHERE id=?",
                           (user["id"], t, t, oid))
@@ -1506,7 +1572,44 @@ def admin_users(q: str = "", role: str = "", limit: int = Query(100, ge=1, le=30
         "id": u["id"], "phone": u["phone"], "name": f"{u['first_name']} {u['last_name']}".strip(),
         "role": u["role"], "driver_status": u["driver_status"], "orders": u["orders"],
         "is_active": bool(u["is_active"]), "created_at": iso(u["created_at"]),
+        "is_test": u["phone"] in TEST_ACCOUNTS,
     } for u in rows]
+
+
+class AdminUserIn(BaseModel):
+    phone: str
+    first_name: str = Field(..., max_length=64)
+    last_name: str = Field("", max_length=64)
+    role: str = "user"                 # user | driver
+    car_brand: str = Field("", max_length=64)
+    car_model: str = Field("", max_length=64)
+    car_color: str = Field("", max_length=32)
+    plate_number: str = Field("", max_length=16)
+    approved: bool = False             # только для водителя: сразу подтвердить (без документов)
+
+
+@app.post("/admin/api/users", include_in_schema=False)
+def admin_create_user(body: AdminUserIn, _=Depends(admin_auth)):
+    """Создать аккаунт вручную. Человек потом входит обычным способом: номер + код из SMS (имя спрашивать не будут)."""
+    phone = need_phone(body.phone)
+    first = body.first_name.strip()
+    if len(first) < 2:
+        raise err(400, "validation_error", "Имя должно быть не короче 2 символов")
+    if body.role not in ("user", "driver"):
+        raise err(400, "validation_error", "role: user или driver")
+    with tx() as c:
+        if one(c, "SELECT id FROM users WHERE phone=?", phone):
+            raise err(409, "phone_exists", "Аккаунт с таким номером уже существует")
+        cur = c.execute("INSERT INTO users (phone, first_name, last_name, role, created_at) VALUES (?,?,?,?,?)",
+                        (phone, first, body.last_name.strip(), body.role, now()))
+        uid = cur.lastrowid
+        if body.role == "driver":
+            ensure_driver_row(c, uid)
+            c.execute(
+                "UPDATE drivers SET car_brand=?, car_model=?, car_color=?, plate_number=?, status=? WHERE user_id=?",
+                (body.car_brand.strip(), body.car_model.strip(), body.car_color.strip(), body.plate_number.strip(),
+                 "approved" if body.approved else "not_uploaded", uid))
+    return JSONResponse({"id": uid, "phone": phone}, status_code=201)
 
 
 class BlockIn(BaseModel):
