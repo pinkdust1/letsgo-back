@@ -485,6 +485,7 @@ function viewUsers() {
         <option value="user" ${state.userRole === 'user' ? 'selected' : ''}>Пассажиры</option>
         <option value="driver" ${state.userRole === 'driver' ? 'selected' : ''}>Водители</option>
       </select>
+      <button class="btn y" data-act="new-user" style="margin-left:auto">+ Добавить аккаунт</button>
     </div>
     <div class="panel"><div class="scroll" id="users"></div></div>`);
   let t;
@@ -503,7 +504,7 @@ async function loadUsers() {
     put(box, html`<table>
       <thead><tr><th>Имя</th><th>Телефон</th><th>Роль</th><th>Заказов</th><th>Регистрация</th><th>Статус</th><th></th></tr></thead>
       <tbody>${list.map(u => html`<tr>
-        <td>${u.name}</td>
+        <td>${u.name} ${u.is_test ? html`<span class="badge info" title="Фиксированный код, SMS не отправляется">тест</span>` : ''}</td>
         <td class="nowrap">${u.phone}</td>
         <td>${u.role === 'driver' ? html`<span class="badge warn">Водитель</span> ${u.driver_status ? badge(DRIVER_STATUS, u.driver_status) : ''}` : html`<span class="badge">Пассажир</span>`}</td>
         <td>${u.orders}</td>
@@ -514,6 +515,36 @@ async function loadUsers() {
           <button class="btn sm ${u.is_active ? 'r' : 'g'}" data-act="block-user" data-id="${u.id}" data-b="${u.is_active ? 1 : 0}" data-name="${u.name}">${u.is_active ? 'Заблокировать' : 'Разблокировать'}</button>
         </div></td></tr>`)}</tbody></table>`);
   } catch (e) { toast(e.message, true); }
+}
+
+function openNewUser() {
+  put($('#modal'), html`<div class="dialog" style="max-width:560px">
+    <button class="btn sm close" data-act="close">Закрыть ✕</button>
+    <h2>Новый аккаунт</h2>
+    <p class="muted small">Человек входит как обычно: номер и код из SMS. Имя при входе спрашивать не будут.</p>
+    <div class="form" style="padding:0;grid-template-columns:1fr 1fr">
+      <div class="field" style="grid-column:1/-1"><label>Телефон: 10 цифр, как в приложении (например 7771234567)</label>
+        <input id="nu-phone" inputmode="numeric" placeholder="7771234567" maxlength="16"></div>
+      <div class="field"><label>Имя</label><input id="nu-first"></div>
+      <div class="field"><label>Фамилия</label><input id="nu-last"></div>
+      <div class="field" style="grid-column:1/-1"><label>Роль</label>
+        <select id="nu-role"><option value="user">Пассажир</option><option value="driver">Водитель</option></select></div>
+      <div id="nu-driver" style="grid-column:1/-1;display:none;gap:14px;grid-template-columns:1fr 1fr">
+        <div class="field"><label>Марка</label><input id="nu-brand" placeholder="Toyota"></div>
+        <div class="field"><label>Модель</label><input id="nu-model" placeholder="Camry"></div>
+        <div class="field"><label>Цвет</label><input id="nu-color" placeholder="Белый"></div>
+        <div class="field"><label>Госномер</label><input id="nu-plate" placeholder="123ABC01"></div>
+        <label style="grid-column:1/-1;display:flex;gap:8px;align-items:center;color:var(--text)">
+          <input type="checkbox" id="nu-approved" checked> Сразу подтвердить (можно принимать заказы без документов)</label>
+      </div>
+    </div>
+    <div style="margin-top:16px"><button class="btn y" data-act="create-user">Создать</button></div>
+  </div>`);
+  $('#nu-role').addEventListener('change', e => {
+    $('#nu-driver').style.display = e.target.value === 'driver' ? 'grid' : 'none';
+  });
+  $('#modal').classList.remove('hidden');
+  $('#nu-phone').focus();
 }
 
 // ============================================================
@@ -652,6 +683,21 @@ const actions = {
     const reason = $('#rejReason').value.trim();
     await api(`/drivers/${el.dataset.uid}/reject`, { method: 'POST', body: { reason } });
     toast('Документы отклонены'); openDriver(el.dataset.uid); loadDrivers(); updateBadges();
+  },
+
+  'new-user': () => openNewUser(),
+  'create-user': async () => {
+    const role = $('#nu-role').value;
+    const r = await api('/users', { method: 'POST', body: {
+      phone: $('#nu-phone').value.trim(), first_name: $('#nu-first').value.trim(), last_name: $('#nu-last').value.trim(), role,
+      ...(role === 'driver' ? {
+        car_brand: $('#nu-brand').value.trim(), car_model: $('#nu-model').value.trim(),
+        car_color: $('#nu-color').value.trim(), plate_number: $('#nu-plate').value.trim(),
+        approved: $('#nu-approved').checked,
+      } : {}),
+    } });
+    closeModal(); toast('Аккаунт создан: ' + r.phone);
+    state.userQ = ''; state.userRole = ''; viewUsers();
   },
 
   'block-user': async el => {
