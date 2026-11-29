@@ -232,12 +232,12 @@ function logout() {
 // ============================================================
 const TABS = [
   ['overview', 'Обзор'], ['orders', 'Заказы'], ['drivers', 'Водители'],
-  ['users', 'Пользователи'], ['pricing', 'Цены и тарифы'], ['promos', 'Промокоды'],
+  ['users', 'Пользователи'], ['codes', 'Коды входа'], ['pricing', 'Цены и тарифы'], ['promos', 'Промокоды'],
 ];
 const state = {
   tab: sessionStorage.getItem('tab') || 'overview',
   orderStatus: 'active', orderQ: '', orderLimit: 50,
-  driverStatus: '', userQ: '', userRole: '',
+  driverStatus: '', userQ: '', userRole: '', codeQ: '',
 };
 let timer = null;
 const stopTimer = () => { if (timer) { clearInterval(timer); timer = null; } };
@@ -260,7 +260,7 @@ function setTab(id) {
   state.tab = id;
   sessionStorage.setItem('tab', id);
   TABS.forEach(([t]) => $('#tab-' + t)?.classList.toggle('on', t === id));
-  ({ overview: viewOverview, orders: viewOrders, drivers: viewDrivers, users: viewUsers, pricing: viewPricing, promos: viewPromos }[id])();
+  ({ overview: viewOverview, orders: viewOrders, drivers: viewDrivers, users: viewUsers, codes: viewCodes, pricing: viewPricing, promos: viewPromos }[id])();
 }
 
 // Автообновление живых вкладок (не трогаем формы и открытые окна)
@@ -270,6 +270,7 @@ function tick() {
   if (state.tab === 'overview') loadOverview();
   if (state.tab === 'orders') loadOrders();
   if (state.tab === 'drivers') loadDrivers();
+  if (state.tab === 'codes') loadCodes();
 }
 
 async function updateBadges() {
@@ -279,6 +280,7 @@ async function updateBadges() {
     const set = (id, n) => { const d = $('#dot-' + id); if (d) { d.textContent = n; d.classList.toggle('hidden', !n); } };
     set('orders', s.searching);
     set('drivers', s.docs_pending);
+    set('codes', s.codes_active);
   } catch (e) { /* уведомление уже показано в api() */ }
 }
 
@@ -400,14 +402,17 @@ async function loadDrivers() {
     if (!$('#drivers')) return;
     if (!list.length) { put(box, html`<div class="empty">Водителей нет</div>`); return; }
     put(box, html`<table>
-      <thead><tr><th>Водитель</th><th>Автомобиль</th><th>Статус</th><th>Линия</th><th>Рейтинг</th><th>Поездок</th><th>Регистрация</th><th></th></tr></thead>
+      <thead><tr><th>Водитель</th><th>Автомобиль</th><th>Статус</th><th>Линия</th><th>Класс</th><th>Рейтинг</th><th>Поездок</th><th>Отказы</th><th>Регистрация</th><th></th></tr></thead>
       <tbody>${list.map(d => html`<tr>
         <td>${d.name}<div class="muted small">${d.phone}</div></td>
         <td>${d.car || '—'}<div class="muted small">${d.plate_number}</div></td>
         <td>${badge(DRIVER_STATUS, d.status)}</td>
-        <td>${d.is_online ? html`<span class="badge ok">на линии</span>` : html`<span class="muted">—</span>`}</td>
+        <td>${d.is_online ? html`<span class="badge ok">на линии</span>` : html`<span class="muted">—</span>`}
+          <div class="muted small">${d.location_at ? 'коорд. ' + fdt(d.location_at) : ''}</div></td>
+        <td>${d.car_class || html`<span class="muted">авто</span>`}${d.seats ? html`<div class="muted small">${d.seats} мест</div>` : ''}</td>
         <td>${d.rating ? '★ ' + d.rating : '—'}</td>
         <td>${d.completed_orders}</td>
+        <td title="Отказы после принятия / заказы, снятые из-за пропажи связи">${d.declines_count} / ${d.timeouts_count}</td>
         <td class="nowrap">${fdt(d.created_at)}</td>
         <td><button class="btn sm ${d.status === 'on_review' ? 'y' : ''}" data-act="open-driver" data-id="${d.user_id}">Документы</button></td>
       </tr>`)}</tbody></table>`);
@@ -425,6 +430,14 @@ async function openDriver(uid) {
         <div>Автомобиль</div><div>${d.car || '—'} ${d.plate_number}</div>
         <div>Статус</div><div>${badge(DRIVER_STATUS, d.status)}</div>
         ${d.rejection_reason ? html`<div>Причина отказа</div><div>${d.rejection_reason}</div>` : ''}
+        <div>Отказы</div><div>${d.declines_count} после принятия · ${d.timeouts_count} снято из-за пропажи связи</div>
+      </div>
+      <div class="bar">
+        <span class="muted">Класс авто:</span>
+        <select id="car-class"><option value="">по умолчанию (младший тариф)</option>
+          ${d.tariffs.map(t => html`<option value="${t.code}" ${d.car_class === t.code ? raw('selected') : ''}>${t.title} (${t.code})</option>`)}</select>
+        <span class="muted">Мест:</span><input id="car-seats" value="${d.seats || ''}" placeholder="любое" style="width:80px">
+        <button class="btn sm y" data-act="save-driver-car" data-uid="${uid}">Сохранить</button>
       </div>
       ${d.documents.length ? d.documents.map(doc => html`<div class="doc">
         <div class="head"><b>${DOC_TYPE[doc.doc_type] || doc.doc_type}</b> ${badge(DRIVER_STATUS, doc.status === 'on_review' ? 'on_review' : doc.status)}
@@ -556,7 +569,10 @@ const FARE_FIELDS = [
   ['offer_recommended_ratio', '«Своя цена»: рекомендуемая (доля от фикс.)'],
   ['offer_min_ratio', '«Своя цена»: минимум (доля)'], ['offer_max_ratio', '«Своя цена»: максимум (доля)'],
   ['offer_price_step', 'Шаг кнопок «− / +», ₸'], ['search_hint_after_s', 'Подсказка «повысьте цену» через, с'],
-  ['search_timeout_s', 'Поиск водителя не дольше, с'], ['currency', 'Валюта'],
+  ['search_timeout_s', 'Поиск водителя не дольше, с'],
+  ['commission_percent', 'Комиссия сервиса, %'],
+  ['promo_covered_by_service', 'Скидку по промокоду оплачивает сервис (1 — да, 0 — вычитается из заработка водителя)'],
+  ['currency', 'Валюта'],
 ];
 let pricing = null;
 
@@ -648,6 +664,45 @@ async function viewPromos() {
 }
 
 // ============================================================
+// Коды входа и регистрации
+// ============================================================
+const CODE_STATUS = { active: ['Активен', 'warn'], used: ['Использован', 'ok'], expired: ['Истёк', ''], locked: ['Попытки исчерпаны', 'bad'] };
+const CODE_KIND = { register: ['Регистрация', 'info'], login: ['Вход', ''] };
+
+function viewCodes() {
+  put($('#view'), html`
+    <h1>Коды входа</h1>
+    <p class="muted">Коды, отправленные при регистрации и входе. Обновляется каждые 5 секунд. Открытый вид кода хранится ограниченное время, потом стирается.</p>
+    <div class="bar"><input id="codeQ" placeholder="Поиск по номеру телефона" value="${state.codeQ}" style="min-width:240px"></div>
+    <div class="panel"><div class="scroll" id="codes"></div></div>`);
+  let t;
+  $('#codeQ').addEventListener('input', e => { clearTimeout(t); t = setTimeout(() => { state.codeQ = e.target.value; loadCodes(); }, 300); });
+  loadCodes();
+}
+
+async function loadCodes() {
+  const box = $('#codes');
+  if (!box) return;
+  try {
+    const list = await api('/codes?' + new URLSearchParams({ q: state.codeQ }));
+    if (!$('#codes')) return;
+    if (!list.length) { put(box, html`<div class="empty">Кодов пока нет</div>`); return; }
+    put(box, html`<table>
+      <thead><tr><th>Отправлен</th><th>Телефон</th><th>Тип</th><th>Код</th><th>Статус</th><th>Попыток</th><th>Действует до</th></tr></thead>
+      <tbody>${list.map(r => html`<tr>
+        <td class="nowrap">${fdt(r.created_at)}</td>
+        <td class="nowrap">${r.phone}</td>
+        <td>${badge(CODE_KIND, r.kind)}</td>
+        <td class="nowrap"><span style="font:700 18px ui-monospace,Menlo,Consolas,monospace;letter-spacing:3px">${r.code || '—'}</span>
+          ${r.fixed ? html`<span class="badge info" title="Код фиксированный (демо / тестовый номер)">фикс.</span>` : ''}</td>
+        <td>${badge(CODE_STATUS, r.status)}</td>
+        <td>${r.attempts}</td>
+        <td class="nowrap">${fdt(r.expires_at)}</td>
+      </tr>`)}</tbody></table>`);
+  } catch (e) { toast(e.message, true); }
+}
+
+// ============================================================
 // Действия (одна точка входа для всех кнопок: data-act)
 // ============================================================
 const num = (v, def = 0) => { const n = parseFloat(String(v).replace(',', '.')); return Number.isFinite(n) ? n : def; };
@@ -665,6 +720,12 @@ const actions = {
     toast('Заказ отменён'); loadOrders(); updateBadges();
   },
 
+  'save-driver-car': async el => {
+    await api(`/drivers/${el.dataset.uid}/car`, { method: 'PUT', body: {
+      car_class: $('#car-class').value, seats: Math.round(num($('#car-seats').value, 0)),
+    } });
+    toast('Класс авто сохранён'); loadDrivers();
+  },
   'driver-filter': el => { state.driverStatus = el.dataset.v; drawDriverChips(); loadDrivers(); },
   'open-driver': el => openDriver(el.dataset.id),
   'view-file': el => viewFile(el.dataset.id, el.dataset.f),
