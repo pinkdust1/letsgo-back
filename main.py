@@ -5,16 +5,22 @@ Let's Go Taxi — бэкенд в одном файле: FastAPI + SQLite (бе�
 Запуск:   DEMO_MODE=1 uvicorn main:app --host 0.0.0.0 --port 8000
 Документация API (Swagger): http://localhost:8000/docs
 """
+import asyncio
 import hmac
 import hashlib
+import json
 import math
 import os
+import queue
 import re
 import secrets
 import sqlite3
+import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Optional
 
@@ -49,6 +55,26 @@ OTP_TTL_S = int(os.environ.get("OTP_TTL_S", 300))
 OTP_COOLDOWN_S = int(os.environ.get("OTP_COOLDOWN_S", 0 if DEMO_MODE else 60))
 OTP_MAX_PER_HOUR = int(os.environ.get("OTP_MAX_PER_HOUR", 5))
 OTP_MAX_ATTEMPTS = int(os.environ.get("OTP_MAX_ATTEMPTS", 5))
+
+# Открытый код хранится в login_codes.code_plain, чтобы админ видел его на вкладке «Коды входа».
+# На проде с настоящими SMS можно выключить: STORE_PLAIN_CODES=0. Открытый вид стирается через CODE_PLAIN_KEEP_S.
+STORE_PLAIN_CODES = env_bool("STORE_PLAIN_CODES", True)
+CODE_PLAIN_KEEP_S = int(os.environ.get("CODE_PLAIN_KEEP_S", 24 * 3600))
+
+# Водители: «пульс», радиусы, фоновая задача
+DRIVER_STALE_S = int(os.environ.get("DRIVER_STALE_S", 150))         # нет координат дольше -> снимаем с линии
+ORDER_STALE_S = int(os.environ.get("ORDER_STALE_S", 180))           # у принявшего нет координат -> заказ в поиск
+LOCATION_FRESH_S = int(os.environ.get("LOCATION_FRESH_S", 120))     # «свежие» координаты (available / accept / arrived)
+AVAILABLE_RADIUS_KM = float(os.environ.get("AVAILABLE_RADIUS_KM", 7))
+ARRIVE_RADIUS_M = int(os.environ.get("ARRIVE_RADIUS_M", 300))       # «Я на месте»
+COMPLETE_RADIUS_M = int(os.environ.get("COMPLETE_RADIUS_M", 1500))  # «Завершить» (мягче)
+MAINT_INTERVAL_S = int(os.environ.get("MAINT_INTERVAL_S", 15))      # период фоновой задачи
+CLASS_ALLOW_LOWER = env_bool("CLASS_ALLOW_LOWER", False)            # 1: водитель Elite может брать и Prime
+PUSH_NEARBY_MAX = int(os.environ.get("PUSH_NEARBY_MAX", 20))        # скольким водителям рядом слать push о новом заказе
+# Проверка расстояния/времени, присланных клиентом
+DISTANCE_TOLERANCE = float(os.environ.get("DISTANCE_TOLERANCE", 0.03))
+MAX_DETOUR = float(os.environ.get("MAX_DETOUR", 6))
+MAX_SPEED_MS = float(os.environ.get("MAX_SPEED_MS", 36))            # 130 км/ч
 
 # Тестовый номер для модераторов Google Play (поле «App access»): для него код всегда REVIEW_CODE, SMS не шлётся.
 # Задаётся двумя переменными окружения: REVIEW_PHONE=+77000000000 REVIEW_CODE=123456 (6 цифр).
@@ -87,6 +113,9 @@ FARE_DEFAULTS = {
     "offer_price_step": 100,       # шаг кнопок «− / +»
     "search_hint_after_s": 30,     # подсказка «повысьте цену»
     "search_timeout_s": 600,       # поиск водителя не дольше 10 минут
+    "commission_percent": 0.0,     # комиссия сервиса с поездки, % (0 — без комиссии)
+    "promo_covered_by_service": 1,  # 1: скидку по промокоду оплачивает сервис (водитель получает с полной цены);
+                                    # 0: скидка вычитается из заработка водителя
     "currency": "₸",
 }
 DEFAULT_TARIFFS = [
@@ -112,6 +141,8 @@ CREATE TABLE IF NOT EXISTS users (
   avatar TEXT NOT NULL DEFAULT '',
   role TEXT NOT NULL DEFAULT 'user',
   is_active INTEGER NOT NULL DEFAULT 1,
+  rating_sum INTEGER NOT NULL DEFAULT 0,
+  rating_count INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS login_codes (
@@ -121,7 +152,9 @@ CREATE TABLE IF NOT EXISTS login_codes (
   created_at INTEGER NOT NULL,
   expires_at INTEGER NOT NULL,
   attempts INTEGER NOT NULL DEFAULT 0,
-  consumed INTEGER NOT NULL DEFAULT 0
+  consumed INTEGER NOT NULL DEFAULT 0,
+  code_plain TEXT NOT NULL DEFAULT '',
+  kind TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS ix_codes_phone ON login_codes(phone, created_at);
 CREATE TABLE IF NOT EXISTS tokens (
@@ -142,6 +175,11 @@ CREATE TABLE IF NOT EXISTS drivers (
   rating_sum INTEGER NOT NULL DEFAULT 0,
   rating_count INTEGER NOT NULL DEFAULT 0,
   completed_orders INTEGER NOT NULL DEFAULT 0,
+  online_at INTEGER,
+  car_class TEXT NOT NULL DEFAULT '',
+  seats INTEGER NOT NULL DEFAULT 0,
+  declines_count INTEGER NOT NULL DEFAULT 0,
+  timeouts_count INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS driver_docs (
@@ -205,6 +243,10 @@ CREATE TABLE IF NOT EXISTS orders (
   cancel_reason TEXT NOT NULL DEFAULT '',
   rating INTEGER,
   rating_comment TEXT NOT NULL DEFAULT '',
+  passenger_rating INTEGER,
+  passenger_rating_comment TEXT NOT NULL DEFAULT '',
+  commission INTEGER NOT NULL DEFAULT 0,
+  driver_earning INTEGER,
   search_started_at INTEGER NOT NULL,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
@@ -217,7 +259,42 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_active_passenger ON orders(passenger_id)
   WHERE status IN ('searching','accepted','arrived','in_progress');
 CREATE UNIQUE INDEX IF NOT EXISTS uq_active_driver ON orders(driver_id)
   WHERE status IN ('accepted','arrived','in_progress');
+CREATE INDEX IF NOT EXISTS ix_orders_driver ON orders(driver_id, status);
+-- Заказы, которые водитель не должен видеть снова: skip (смахнул), cancel (отказался после принятия), timeout (пропал)
+CREATE TABLE IF NOT EXISTS order_declines (
+  order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+  driver_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  reason TEXT NOT NULL DEFAULT 'skip',
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (order_id, driver_id)
+);
+CREATE INDEX IF NOT EXISTS ix_declines_driver ON order_declines(driver_id);
+CREATE TABLE IF NOT EXISTS device_tokens (
+  token TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  platform TEXT NOT NULL DEFAULT 'android',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_tokens_user ON device_tokens(user_id);
 """
+
+# Колонки, добавленные после первой версии схемы: для уже существующей базы (CREATE TABLE IF NOT EXISTS их не добавит)
+MIGRATIONS = [
+    ("users", "rating_sum", "INTEGER NOT NULL DEFAULT 0"),
+    ("users", "rating_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("login_codes", "code_plain", "TEXT NOT NULL DEFAULT ''"),
+    ("login_codes", "kind", "TEXT NOT NULL DEFAULT ''"),
+    ("drivers", "online_at", "INTEGER"),
+    ("drivers", "car_class", "TEXT NOT NULL DEFAULT ''"),
+    ("drivers", "seats", "INTEGER NOT NULL DEFAULT 0"),
+    ("drivers", "declines_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("drivers", "timeouts_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("orders", "passenger_rating", "INTEGER"),
+    ("orders", "passenger_rating_comment", "TEXT NOT NULL DEFAULT ''"),
+    ("orders", "commission", "INTEGER NOT NULL DEFAULT 0"),
+    ("orders", "driver_earning", "INTEGER"),
+]
 
 
 @contextmanager
@@ -253,6 +330,9 @@ def init_db():
     conn = sqlite3.connect(DB_PATH, isolation_level=None)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(SCHEMA)
+    for table, col, ddl in MIGRATIONS:
+        if col not in {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
     conn.close()
     with tx() as c:
         if not one(c, "SELECT code FROM tariffs LIMIT 1"):
@@ -529,7 +609,29 @@ class PromoIn(BaseModel):
 # ============================================================
 # Приложение и обработка ошибок
 # ============================================================
-app = FastAPI(title="Let's Go Taxi", version="1.0")
+async def maintenance_loop():
+    """Фоновая задача: закрывает просроченные заказы, снимает «мёртвых» водителей с линии и т.д."""
+    while True:
+        try:
+            await asyncio.to_thread(run_maintenance)
+        except Exception as e:  # задача не должна умирать из-за одной ошибки
+            print(f"[maintenance] ошибка: {e!r}")
+        await asyncio.sleep(MAINT_INTERVAL_S)
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    push_init()
+    if PUSH_ENABLED:
+        push_start()
+    task = asyncio.create_task(maintenance_loop())
+    try:
+        yield
+    finally:
+        task.cancel()
+
+
+app = FastAPI(title="Let's Go Taxi", version="1.1", lifespan=lifespan)
 app.mount("/media", StaticFiles(directory=str(AVATAR_DIR)), name="media")
 
 
@@ -623,6 +725,8 @@ def driver_out(c, user_id):
         "is_online": bool(d["is_online"]),
         "rating": round(d["rating_sum"] / d["rating_count"], 2) if d["rating_count"] else None,
         "completed_orders": d["completed_orders"],
+        "car_class": driver_class(c, d), "seats": d["seats"],  # назначает админ
+        "declines_count": d["declines_count"],
         "documents": docs,
     }
 
@@ -668,6 +772,7 @@ if TEST_ACCOUNTS:
 
 
 # ---------- вход по коду ----------
+
 @app.post("/api/auth/request-code")
 def request_code(body: PhoneIn):
     """Отправить код. Один вход и для регистрации, и для логина."""
@@ -692,9 +797,11 @@ def request_code(body: PhoneIn):
             code = DEMO_CODE
         else:
             code = f"{secrets.randbelow(10 ** 6):06d}"
+        # kind: регистрация (номера ещё нет в users) или вход; plain — открытый код для вкладки «Коды входа»
+        kind = "login" if one(c, "SELECT 1 AS x FROM users WHERE phone=?", phone) else "register"
         c.execute(
-            "INSERT INTO login_codes (phone, code_hash, created_at, expires_at) VALUES (?,?,?,?)",
-            (phone, hash_code(phone, code), t, t + OTP_TTL_S),
+            "INSERT INTO login_codes (phone, code_hash, created_at, expires_at, code_plain, kind) VALUES (?,?,?,?,?,?)",
+            (phone, hash_code(phone, code), t, t + OTP_TTL_S, code if STORE_PLAIN_CODES else "", kind),
         )
     if not DEMO_MODE and not is_review:
         send_sms(phone, f"Let's Go Taxi: код {code}. Никому его не сообщайте.")
@@ -824,6 +931,8 @@ def erase_user(c, user_id):
         for f in (r["pdf"], r["front"], r["back"]) if f
     ]
     c.execute("DELETE FROM tokens WHERE user_id=?", (user_id,))
+    c.execute("DELETE FROM device_tokens WHERE user_id=?", (user_id,))
+    c.execute("DELETE FROM order_declines WHERE driver_id=?", (user_id,))
     c.execute("DELETE FROM driver_docs WHERE user_id=?", (user_id,))
     c.execute("DELETE FROM user_promos WHERE user_id=?", (user_id,))
     c.execute("DELETE FROM drivers WHERE user_id=?", (user_id,))
@@ -983,6 +1092,7 @@ def upload_document(
         return driver_out(c, user["id"])
 
 
+
 @app.post("/api/driver/online")
 def driver_online(body: OnlineIn, user=Depends(driver_user)):
     """Выйти на линию можно только после подтверждения документов."""
@@ -990,16 +1100,47 @@ def driver_online(body: OnlineIn, user=Depends(driver_user)):
         d = one(c, "SELECT status FROM drivers WHERE user_id=?", user["id"])
         if body.online and (not d or d["status"] != "approved"):
             raise err(403, "not_approved", "Документы ещё не подтверждены")
-        c.execute("UPDATE drivers SET is_online=? WHERE user_id=?", (1 if body.online else 0, user["id"]))
+        c.execute("UPDATE drivers SET is_online=?, online_at=? WHERE user_id=?",
+                  (1 if body.online else 0, now(), user["id"]))
     return {"online": body.online}
 
 
 @app.post("/api/driver/location")
 def driver_location(body: LocationIn, user=Depends(driver_user)):
+    """Координаты водителя — он же «пульс»: нет координат дольше DRIVER_STALE_S — сервер сам снимет с линии.
+    Ответ 204; заголовок X-Driver-Online (1/0) говорит, на линии ли ещё водитель."""
     with tx() as c:
         ensure_driver_row(c, user["id"])
         c.execute("UPDATE drivers SET lat=?, lng=?, location_at=? WHERE user_id=?",
                   (body.lat, body.lng, now(), user["id"]))
+        on = c.execute("SELECT is_online FROM drivers WHERE user_id=?", (user["id"],)).fetchone()[0]
+    return Response(status_code=204, headers={"X-Driver-Online": str(on)})
+
+
+# ---------- токены устройств для push (FCM) ----------
+class DeviceIn(BaseModel):
+    token: str = Field(..., min_length=10, max_length=4096)
+    platform: str = Field("android", max_length=16)
+
+
+@app.post("/api/devices")
+def register_device(body: DeviceIn, user=Depends(auth_user)):
+    """Зарегистрировать FCM-токен устройства (после входа и при обновлении токена).
+    Токен уникален: если на телефоне зашёл другой пользователь, токен переходит к нему."""
+    t = now()
+    with tx() as c:
+        c.execute(
+            "INSERT INTO device_tokens (token, user_id, platform, created_at, updated_at) VALUES (?,?,?,?,?) "
+            "ON CONFLICT(token) DO UPDATE SET user_id=excluded.user_id, platform=excluded.platform, updated_at=excluded.updated_at",
+            (body.token.strip(), user["id"], body.platform.strip() or "android", t, t))
+    return Response(status_code=204)
+
+
+@app.post("/api/devices/unregister")
+def unregister_device(body: DeviceIn, user=Depends(auth_user)):
+    """Удалить токен (вызывайте при выходе из аккаунта)."""
+    with tx() as c:
+        c.execute("DELETE FROM device_tokens WHERE token=? AND user_id=?", (body.token.strip(), user["id"]))
     return Response(status_code=204)
 
 
@@ -1079,13 +1220,288 @@ def activate_promo(body: PromoIn, user=Depends(auth_user)):
 # Заказы: общие функции
 # ============================================================
 def expire_stale(c, fare):
-    """Поиск, не нашедший водителя за search_timeout_s, закрываем (статус expired)."""
+    """Поиск, не нашедший водителя за search_timeout_s, закрываем (статус expired). Возвращает закрытые заказы.
+    Вызывается из фоновой задачи и из ЗАПИСЫВАЮЩИХ эндпоинтов; в опросах (available / get_order / current) не нужна."""
     t = now()
-    c.execute(
-        "UPDATE orders SET status='expired', cancelled_by='system', cancelled_at=?, updated_at=? "
-        "WHERE status='searching' AND search_started_at < ?",
-        (t, t, t - fare["search_timeout_s"]),
+    rows = many(c, "SELECT id, passenger_id FROM orders WHERE status='searching' AND search_started_at < ?",
+                t - fare["search_timeout_s"])
+    if rows:
+        c.execute(
+            "UPDATE orders SET status='expired', cancelled_by='system', cancelled_at=?, updated_at=? "
+            "WHERE status='searching' AND search_started_at < ?",
+            (t, t, t - fare["search_timeout_s"]),
+        )
+    return rows
+
+
+# ---------- «пульс» водителей и зависшие заказы ----------
+def release_stuck_orders(c):
+    """Принятый (accepted / arrived) заказ, у водителя которого нет координат дольше ORDER_STALE_S,
+    возвращаем в поиск (как при cancel). Водитель снимается с линии, ему записывается timeout."""
+    t = now()
+    rows = many(
+        c,
+        "SELECT o.id, o.passenger_id, o.driver_id FROM orders o JOIN drivers d ON d.user_id = o.driver_id "
+        "WHERE o.status IN ('accepted','arrived') AND "
+        "MAX(COALESCE(d.location_at,0), COALESCE(o.accepted_at,0), COALESCE(o.arrived_at,0)) < ?",
+        t - ORDER_STALE_S,
     )
+    for o in rows:
+        c.execute("UPDATE orders SET driver_id=NULL, status='searching', accepted_at=NULL, arrived_at=NULL, "
+                  "search_started_at=?, updated_at=? WHERE id=?", (t, t, o["id"]))
+        c.execute("INSERT OR IGNORE INTO order_declines (order_id, driver_id, reason, created_at) VALUES (?,?,'timeout',?)",
+                  (o["id"], o["driver_id"], t))
+        c.execute("UPDATE drivers SET is_online=0, timeouts_count = timeouts_count + 1 WHERE user_id=?", (o["driver_id"],))
+    return rows
+
+
+def drop_stale_drivers(c):
+    """Водитель на линии, но координат нет дольше DRIVER_STALE_S (закрыл приложение / пропал интернет) -> офлайн.
+    Тех, у кого есть заказ в работе, не трогаем: ими занимается release_stuck_orders."""
+    cur = c.execute(
+        "UPDATE drivers SET is_online=0 WHERE is_online=1 "
+        "AND MAX(COALESCE(location_at,0), COALESCE(online_at,0)) < ? "
+        f"AND user_id NOT IN (SELECT driver_id FROM orders WHERE driver_id IS NOT NULL AND status IN {IN_WORK_SQL})",
+        (now() - DRIVER_STALE_S,),
+    )
+    return cur.rowcount
+
+
+def purge_codes(c):
+    """Открытый вид кода стираем через CODE_PLAIN_KEEP_S, сами записи — через 7 суток."""
+    t = now()
+    c.execute("UPDATE login_codes SET code_plain='' WHERE code_plain!='' AND created_at < ?", (t - CODE_PLAIN_KEEP_S,))
+    c.execute("DELETE FROM login_codes WHERE created_at < ?", (t - 7 * 86400,))
+
+
+_last_purge = [0.0]
+
+
+def run_maintenance():
+    """Один проход фоновой задачи (раз в MAINT_INTERVAL_S). Идемпотентна: безопасно, если запущена в нескольких процессах."""
+    notes = []
+    with tx() as c:
+        fare = get_fare(c)
+        expired = expire_stale(c, fare)
+        for o in expired:
+            notes.append(note(o["passenger_id"], "Водитель не найден",
+                              "Поиск завершён. Попробуйте оформить заказ ещё раз", o["id"], "order_expired"))
+        released = release_stuck_orders(c)
+        for o in released:
+            notes.append(note(o["passenger_id"], "Водитель не отвечает", "Ищем другого водителя", o["id"], "order_searching"))
+            notes.append(note(o["driver_id"], "Заказ снят", "Нет связи с вашим устройством: заказ возвращён в поиск",
+                              o["id"], "order_released"))
+            notes += notify_new_order(c, one(c, "SELECT * FROM orders WHERE id=?", o["id"]))
+        offline = drop_stale_drivers(c)
+        if time.time() - _last_purge[0] > 600:
+            purge_codes(c)
+            _last_purge[0] = time.time()
+    push_notes(notes)
+    return {"expired": len(expired), "released": len(released), "offline": offline}
+
+
+# ---------- отбор заказов для водителя ----------
+def fresh_dist_m(d, lat, lng, t=None):
+    """Расстояние (м) от водителя до точки по СВЕЖИМ координатам или None, если координат нет / они устарели."""
+    t = t or now()
+    if not d or d.get("lat") is None or d.get("lng") is None or d.get("location_at") is None:
+        return None
+    if t - d["location_at"] > LOCATION_FRESH_S:
+        return None
+    return haversine_km(d["lat"], d["lng"], lat, lng) * 1000
+
+
+def default_class(c):
+    """Класс по умолчанию (водителю админ ещё не назначил): самый младший активный тариф."""
+    r = one(c, "SELECT code FROM tariffs WHERE is_active=1 ORDER BY sort_order, rowid LIMIT 1")
+    return r["code"] if r else ""
+
+
+def driver_class(c, d):
+    return (d.get("car_class") or "").strip() or default_class(c)
+
+
+def tariff_sort_map(c):
+    return {r["code"]: r["sort_order"] for r in many(c, "SELECT code, sort_order FROM tariffs")}
+
+
+def order_fits_driver(o, tariff_seats, d, cls, sorts, test=False):
+    """Подходит ли заказ водителю по классу авто и числу мест.
+    «Своя цена» (offer): пассажир тариф не выбирал, поэтому заказ виден водителям любого класса.
+    Тестовые аккаунты Google Play (test=True) классом не ограничиваем: модератор должен увидеть любой тариф."""
+    if test or o["mode"] == "offer":
+        return True
+    if o["tariff_code"] != cls:
+        if not (CLASS_ALLOW_LOWER and sorts.get(o["tariff_code"], 10 ** 9) <= sorts.get(cls, -1)):
+            return False
+    if d.get("seats") and tariff_seats and d["seats"] < tariff_seats:
+        return False
+    return True
+
+
+def nearby_driver_ids(c, o):
+    """Водители, которым подходит новый заказ (на линии, свежие координаты, радиус, класс, не отказывались и не заняты),
+    ближайшие первыми, не больше PUSH_NEARBY_MAX."""
+    t = now()
+    pp = one(c, "SELECT phone FROM users WHERE id=?", o["passenger_id"])
+    test = bool(pp) and is_test_phone(pp["phone"])
+    tf = one(c, "SELECT seats FROM tariffs WHERE code=?", o["tariff_code"]) or {}
+    rows = many(
+        c,
+        "SELECT d.*, u.phone AS phone FROM drivers d JOIN users u ON u.id = d.user_id "
+        "WHERE d.status='approved' AND d.is_online=1 AND u.is_active=1 AND d.user_id != ? AND d.location_at >= ? "
+        "AND NOT EXISTS (SELECT 1 FROM order_declines od WHERE od.order_id = ? AND od.driver_id = d.user_id) "
+        f"AND d.user_id NOT IN (SELECT driver_id FROM orders WHERE driver_id IS NOT NULL AND status IN {IN_WORK_SQL})",
+        o["passenger_id"], t - LOCATION_FRESH_S, o["id"],
+    )
+    sorts, default = tariff_sort_map(c), default_class(c)
+    found = []
+    for d in rows:
+        if is_test_phone(d["phone"]) != test:
+            continue
+        if not order_fits_driver(o, tf.get("seats"), d, d["car_class"] or default, sorts, test):
+            continue
+        dist = haversine_km(d["lat"], d["lng"], o["pickup_lat"], o["pickup_lng"])
+        if dist > AVAILABLE_RADIUS_KM and not test:
+            continue
+        found.append((dist, d["user_id"]))
+    found.sort()
+    return [uid for _, uid in found[:PUSH_NEARBY_MAX]]
+
+
+# ---------- push-уведомления (FCM HTTP v1) ----------
+# Нужен ключ сервисного аккаунта Firebase: FIREBASE_CREDENTIALS=/путь/к/key.json (или сам JSON в переменной)
+# и пакеты: pip install google-auth requests. Без ключа push просто выключены, остальное работает.
+FIREBASE_CREDENTIALS = os.environ.get("FIREBASE_CREDENTIALS", "").strip()
+PUSH_ENABLED = False
+_fcm = {"project": "", "creds": None}
+_push_q = queue.Queue(maxsize=2000)
+_push_thread = [None]
+
+PUSH_STATUS_TEXT = {
+    "arrived": ("Водитель на месте", "Выходите — водитель вас ждёт"),
+    "start": ("Поехали", "Поездка началась"),
+    "complete": ("Поездка завершена", "Спасибо, что выбрали нас! Оцените поездку"),
+}
+
+
+def note(user_ids, title, body, order_id, kind):
+    """Одно уведомление: (кому, заголовок, текст, data для приложения)."""
+    ids = list(user_ids) if isinstance(user_ids, (list, tuple, set)) else [user_ids]
+    return ids, title, body, {"type": kind, "order_id": order_id}
+
+
+def notify_new_order(c, o):
+    ids = nearby_driver_ids(c, o)
+    if not ids:
+        return []
+    cur = get_fare(c)["currency"]
+    where = o["pickup_address"] or "Новый заказ рядом"
+    return [note(ids, "Новый заказ рядом", f"{where} · {o['price']} {cur}", o["id"], "new_order")]
+
+
+def push_init():
+    global PUSH_ENABLED
+    if not FIREBASE_CREDENTIALS:
+        print("  [push] FIREBASE_CREDENTIALS не задан: push-уведомления выключены\n")
+        return
+    try:
+        from google.oauth2 import service_account
+        raw = FIREBASE_CREDENTIALS if FIREBASE_CREDENTIALS.startswith("{") else Path(FIREBASE_CREDENTIALS).read_text()
+        info = json.loads(raw)
+        _fcm["creds"] = service_account.Credentials.from_service_account_info(
+            info, scopes=["https://www.googleapis.com/auth/firebase.messaging"])
+        _fcm["project"] = info["project_id"]
+        PUSH_ENABLED = True
+        print(f"  [push] FCM включён (проект {_fcm['project']})\n")
+    except Exception as e:
+        print(f"  [push] не удалось включить FCM: {e!r}. Нужны пакеты google-auth и requests и корректный ключ\n")
+
+
+def _fcm_access_token():
+    creds = _fcm["creds"]
+    if not creds.valid:
+        from google.auth.transport.requests import Request as GoogleRequest
+        creds.refresh(GoogleRequest())
+    return creds.token
+
+
+def _fcm_send(token, title, body, data):
+    """Отправляет одно сообщение. False — токен мёртв (его надо удалить), True — иначе."""
+    msg = {"message": {"token": token, "notification": {"title": title, "body": body},
+                       "data": {k: str(v) for k, v in data.items()}, "android": {"priority": "HIGH"}}}
+    req = urllib.request.Request(
+        f"https://fcm.googleapis.com/v1/projects/{_fcm['project']}/messages:send",
+        data=json.dumps(msg).encode(), method="POST",
+        headers={"Authorization": "Bearer " + _fcm_access_token(), "Content-Type": "application/json"})
+    try:
+        urllib.request.urlopen(req, timeout=10).read()
+        return True
+    except urllib.error.HTTPError as e:
+        text = e.read().decode("utf-8", "ignore")
+        if e.code == 404 or "UNREGISTERED" in text:
+            return False
+        print(f"[push] FCM {e.code}: {text[:200]}")
+        return True
+
+
+def deliver_push(user_ids, title, body, data):
+    with tx(False) as c:
+        marks = ",".join("?" * len(user_ids))
+        tokens = [r["token"] for r in c.execute(f"SELECT token FROM device_tokens WHERE user_id IN ({marks})", user_ids)]
+    dead = []
+    for tok in tokens:
+        try:
+            if not _fcm_send(tok, title, body, data):
+                dead.append(tok)
+        except Exception as e:
+            print(f"[push] ошибка отправки: {e!r}")
+    if dead:
+        with tx() as c:
+            c.executemany("DELETE FROM device_tokens WHERE token=?", [(t,) for t in dead])
+
+
+def _push_worker():
+    while True:
+        job = _push_q.get()
+        try:
+            deliver_push(*job)
+        except Exception as e:
+            print(f"[push] ошибка: {e!r}")
+
+
+def push_start():
+    if _push_thread[0] is None:
+        _push_thread[0] = threading.Thread(target=_push_worker, name="push", daemon=True)
+        _push_thread[0].start()
+
+
+def push_notes(notes):
+    """Ставит уведомления в очередь. Вызывать ПОСЛЕ коммита транзакции; сеть тут не трогается (отправляет поток)."""
+    if not PUSH_ENABLED:
+        return
+    for ids, title, body, data in notes:
+        if ids:
+            try:
+                _push_q.put_nowait((ids, title, body, data))
+            except queue.Full:
+                print("[push] очередь переполнена, уведомление пропущено")
+
+
+# ---------- заработок ----------
+def calc_earning(price, discount, fare):
+    """(комиссия, заработок водителя). База — цена заказа; если promo_covered_by_service=0, то цена за вычетом скидки."""
+    base = price if fare["promo_covered_by_service"] else max(0, price - discount)
+    commission = round_price(base * fare["commission_percent"] / 100.0, 1)
+    return commission, max(0, base - commission)
+
+
+def week_start():
+    """Начало текущей недели (понедельник 00:00 по местному времени) в UTC-секундах."""
+    off = TZ_OFFSET_H * 3600
+    local_day = (now() + off) // 86400
+    monday = local_day - (local_day + 3) % 7  # 1 января 1970 — четверг
+    return monday * 86400 - off
 
 
 def order_out(c, o, fare):
@@ -1129,8 +1545,9 @@ def order_out(c, o, fare):
     return out
 
 
-def get_own_order(c, user_id, oid, fare):
-    expire_stale(c, fare)
+
+def get_own_order(c, user_id, oid, fare=None):
+    """Заказ пассажира. В базу ничего не пишет: просроченные заказы закрывает фоновая задача run_maintenance."""
     o = one(c, "SELECT * FROM orders WHERE id=? AND passenger_id=?", oid, user_id)
     if not o:
         raise err(404, "not_found", "Заказ не найден")
@@ -1140,17 +1557,36 @@ def get_own_order(c, user_id, oid, fare):
 # ============================================================
 # Заказы пассажира
 # ============================================================
+
+def check_route(body):
+    """distance_m / duration_s приходят от клиента — проверяем по двум точкам.
+    Расстояние не может быть короче прямой (с небольшим допуском на привязку к дороге) и неправдоподобно длинным;
+    время не может быть меньше, чем при скорости MAX_SPEED_MS. Если отдалённо ниже прямой — поднимаем до прямой."""
+    straight_m = haversine_km(body.pickup_lat, body.pickup_lng, body.dropoff_lat, body.dropoff_lng) * 1000
+    lo = max(0.0, straight_m * (1 - DISTANCE_TOLERANCE) - 50)
+    hi = straight_m * MAX_DETOUR + 3000
+    if body.distance_m < lo:
+        raise err(400, "invalid_distance", "Расстояние маршрута меньше, чем по прямой между точками")
+    if body.distance_m > hi:
+        raise err(400, "invalid_distance", "Расстояние маршрута выглядит неправдоподобно")
+    distance_m = max(body.distance_m, int(math.ceil(straight_m)))
+    duration_s = max(body.duration_s, int(math.ceil(distance_m / MAX_SPEED_MS)))
+    return distance_m, duration_s
+
+
 @app.post("/api/orders")
 def create_order(body: OrderIn, user=Depends(auth_user)):
     """Создать заказ и начать поиск водителя. Цену всегда считает сервер: для mode=fixed присланная цена
-    игнорируется, для mode=offer проверяется на допустимый диапазон."""
+    игнорируется, для mode=offer проверяется на допустимый диапазон. Расстояние и время проверяются по точкам."""
+    distance_m, duration_s = check_route(body)
+    notes = []
     with tx() as c:
         fare = get_fare(c)
         expire_stale(c, fare)
         if one(c, f"SELECT id FROM orders WHERE passenger_id=? AND status IN {ACTIVE_SQL}", user["id"]):
             raise err(409, "active_order_exists", "У вас уже есть активный заказ")
 
-        q = build_quote(body.distance_m, body.duration_s, fare)
+        q = build_quote(distance_m, duration_s, fare)
         if body.mode == "fixed":
             if not body.tariff:
                 raise err(400, "validation_error", "Выберите тариф")
@@ -1183,13 +1619,17 @@ def create_order(body: OrderIn, user=Depends(auth_user)):
                 "price, promo_code, discount, search_started_at, created_at, updated_at) "
                 "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (user["id"], body.mode, tariff["code"], body.pickup_address, body.pickup_lat, body.pickup_lng,
-                 body.dropoff_address, body.dropoff_lat, body.dropoff_lng, body.distance_m, body.duration_s,
+                 body.dropoff_address, body.dropoff_lat, body.dropoff_lng, distance_m, duration_s,
                  tariff_price(q, tariff), q["recommended"], price, promo_code, discount, t, t, t),
             )
         except sqlite3.IntegrityError:
             raise err(409, "active_order_exists", "У вас уже есть активный заказ")
         order = one(c, "SELECT * FROM orders WHERE id=?", cur.lastrowid)
-        return JSONResponse(order_out(c, order, fare), status_code=201)
+        notes += notify_new_order(c, order)
+        result = order_out(c, order, fare)
+    push_notes(notes)
+    return JSONResponse(result, status_code=201)
+
 
 
 @app.get("/api/orders")
@@ -1197,10 +1637,9 @@ def my_orders(
     active: int = Query(0), limit: int = Query(30, ge=1, le=100), offset: int = Query(0, ge=0),
     user=Depends(auth_user),
 ):
-    """История заказов, новые первыми. ?active=1 — только активные."""
-    with tx() as c:
+    """История заказов, новые первыми. ?active=1 — только активные. Только чтение."""
+    with tx(False) as c:
         fare = get_fare(c)
-        expire_stale(c, fare)
         sql = "SELECT * FROM orders WHERE passenger_id=?"
         if active:
             sql += f" AND status IN {ACTIVE_SQL}"
@@ -1208,12 +1647,12 @@ def my_orders(
         return [order_out(c, o, fare) for o in rows]
 
 
+
 @app.get("/api/orders/current")
 def current_order(user=Depends(auth_user)):
-    """Активный заказ (чтобы восстановить экран поиска после перезапуска приложения) или 204."""
-    with tx() as c:
+    """Активный заказ (чтобы восстановить экран поиска после перезапуска приложения) или 204. Только чтение."""
+    with tx(False) as c:
         fare = get_fare(c)
-        expire_stale(c, fare)
         o = one(c, f"SELECT * FROM orders WHERE passenger_id=? AND status IN {ACTIVE_SQL} ORDER BY id DESC LIMIT 1",
                 user["id"])
         if not o:
@@ -1221,10 +1660,11 @@ def current_order(user=Depends(auth_user)):
         return order_out(c, o, fare)
 
 
+
 @app.get("/api/orders/{oid}")
 def get_order(oid: int, user=Depends(auth_user)):
-    """Статус заказа. Приложение опрашивает этот адрес раз в 2–3 секунды."""
-    with tx() as c:
+    """Статус заказа. Приложение опрашивает этот адрес раз в 2–3 секунды. Только чтение (tx(False))."""
+    with tx(False) as c:
         fare = get_fare(c)
         return order_out(c, get_own_order(c, user["id"], oid, fare), fare)
 
@@ -1236,6 +1676,7 @@ def patch_order(oid: int, body: OrderPatchIn, user=Depends(auth_user)):
         raise err(400, "validation_error", "Передайте tariff или price")
     with tx() as c:
         fare = get_fare(c)
+        expire_stale(c, fare)
         o = get_own_order(c, user["id"], oid, fare)
         if o["status"] != "searching":
             raise err(409, "not_searching", "Изменить условия можно только во время поиска")
@@ -1270,9 +1711,11 @@ def patch_order(oid: int, body: OrderPatchIn, user=Depends(auth_user)):
         return order_out(c, one(c, "SELECT * FROM orders WHERE id=?", oid), fare)
 
 
+
 @app.post("/api/orders/{oid}/cancel")
 def cancel_order(oid: int, body: Optional[CancelIn] = None, user=Depends(auth_user)):
     """«Отменить поиск» / отмена заказа (пока поездка не началась)."""
+    notes = []
     with tx() as c:
         fare = get_fare(c)
         o = get_own_order(c, user["id"], oid, fare)
@@ -1284,7 +1727,11 @@ def cancel_order(oid: int, body: Optional[CancelIn] = None, user=Depends(auth_us
             "updated_at=? WHERE id=?",
             ((body.reason if body else "")[:255], t, t, oid),
         )
-        return order_out(c, one(c, "SELECT * FROM orders WHERE id=?", oid), fare)
+        if o["driver_id"]:
+            notes.append(note(o["driver_id"], "Заказ отменён", "Пассажир отменил заказ", oid, "order_cancelled"))
+        result = order_out(c, one(c, "SELECT * FROM orders WHERE id=?", oid), fare)
+    push_notes(notes)
+    return result
 
 
 @app.post("/api/orders/{oid}/rate")
@@ -1307,34 +1754,52 @@ def rate_order(oid: int, body: RateIn, user=Depends(auth_user)):
 # ============================================================
 # Заказы водителя
 # ============================================================
+
 def passenger_block(c, o):
-    p = one(c, "SELECT id, first_name, phone FROM users WHERE id=?", o["passenger_id"])
-    return {"id": p["id"], "name": p["first_name"], "phone": p["phone"]}
+    p = one(c, "SELECT id, first_name, phone, rating_sum, rating_count FROM users WHERE id=?", o["passenger_id"])
+    return {"id": p["id"], "name": p["first_name"], "phone": p["phone"],
+            "rating": round(p["rating_sum"] / p["rating_count"], 2) if p["rating_count"] else None,
+            "order_rating": o["passenger_rating"]}
+
 
 
 @app.get("/api/driver/orders/available")
 def available_orders(user=Depends(driver_user)):
-    """Заказы, которые сейчас ищут водителя (подтверждённым водителям); ближайшие первыми, если известны координаты."""
-    with tx() as c:
+    """Заказы, которые сейчас ищут водителя, для ЭТОГО водителя: свежие координаты, радиус AVAILABLE_RADIUS_KM,
+    его класс авто, без заказов, от которых он отказался. Ближайшие первыми. Ничего не пишет в базу."""
+    with tx(False) as c:
         fare = get_fare(c)
         d = one(c, "SELECT * FROM drivers WHERE user_id=?", user["id"])
         if not d or d["status"] != "approved":
             raise err(403, "not_approved", "Документы ещё не подтверждены")
-        expire_stale(c, fare)
+        t = now()
+        test = is_test_phone(user["phone"])
+        if not test and fresh_dist_m(d, 0, 0, t) is None:
+            # Нет свежих координат — заказов не показываем (приложение может подсказать «включите GPS»)
+            return JSONResponse([], headers={"X-Location-Stale": "1"})
+        cls, sorts = driver_class(c, d), tariff_sort_map(c)
         # Тестовый водитель видит только заказы тестовых пассажиров, реальные водители — только реальных
         test_ph = tuple(TEST_ACCOUNTS)
         rows = many(
             c,
-            "SELECT o.*, u.first_name AS passenger_name FROM orders o JOIN users u ON u.id = o.passenger_id "
-            f"WHERE o.status='searching' AND o.passenger_id != ? AND (u.phone IN ({','.join('?' * len(test_ph))})) = ? "
-            "ORDER BY o.search_started_at DESC LIMIT 50",
-            user["id"], *test_ph, 1 if is_test_phone(user["phone"]) else 0,
+            "SELECT o.*, u.first_name AS passenger_name, tf.seats AS tariff_seats FROM orders o "
+            "JOIN users u ON u.id = o.passenger_id LEFT JOIN tariffs tf ON tf.code = o.tariff_code "
+            f"WHERE o.status='searching' AND o.search_started_at >= ? AND o.passenger_id != ? "
+            f"AND (u.phone IN ({','.join('?' * len(test_ph))})) = ? "
+            "AND NOT EXISTS (SELECT 1 FROM order_declines od WHERE od.order_id = o.id AND od.driver_id = ?) "
+            "ORDER BY o.search_started_at DESC LIMIT 200",
+            t - fare["search_timeout_s"], user["id"], *test_ph, 1 if test else 0, user["id"],
         )
         out = []
         for o in rows:
+            if not order_fits_driver(o, o["tariff_seats"], d, cls, sorts, test):
+                continue
             dist = None
             if d["lat"] is not None:
-                dist = round(haversine_km(d["lat"], d["lng"], o["pickup_lat"], o["pickup_lng"]), 2)
+                dist = haversine_km(d["lat"], d["lng"], o["pickup_lat"], o["pickup_lng"])
+                if not test and dist > AVAILABLE_RADIUS_KM:
+                    continue
+                dist = round(dist, 2)
             out.append({
                 "id": o["id"], "mode": o["mode"], "tariff": o["tariff_code"], "passenger_name": o["passenger_name"],
                 "pickup": {"address": o["pickup_address"], "lat": o["pickup_lat"], "lng": o["pickup_lng"]},
@@ -1344,7 +1809,7 @@ def available_orders(user=Depends(driver_user)):
             })
         if d["lat"] is not None:
             out.sort(key=lambda x: x["distance_to_pickup_km"])
-        return out
+        return out[:50]
 
 
 @app.get("/api/driver/orders/current")
@@ -1367,6 +1832,72 @@ def driver_history(limit: int = Query(30, ge=1, le=100), offset: int = Query(0, 
         return [{**order_out(c, o, fare), "passenger": passenger_block(c, o)} for o in rows]
 
 
+
+@app.get("/api/driver/earnings")
+def driver_earnings(user=Depends(driver_user)):
+    """Заработок водителя: сегодня / текущая неделя (с понедельника) / всего + число поездок.
+    Сумма за поездку считается при завершении и сохраняется в заказе (commission, driver_earning):
+    смена комиссии в админке не переписывает историю. Для старых заказов без снимка считается по текущим настройкам."""
+    with tx(False) as c:
+        fare = get_fare(c)
+        rows = many(c, "SELECT price, discount, commission, driver_earning, completed_at FROM orders "
+                       "WHERE driver_id=? AND status='completed'", user["id"])
+    today, week = day_start(), week_start()
+    res = {k: {"earnings": 0, "commission": 0, "trips": 0} for k in ("today", "week", "total")}
+    for o in rows:
+        if o["driver_earning"] is None:
+            comm, earn = calc_earning(o["price"], o["discount"], fare)
+        else:
+            comm, earn = o["commission"], o["driver_earning"]
+        buckets = ["total"]
+        if o["completed_at"] and o["completed_at"] >= week:
+            buckets.append("week")
+        if o["completed_at"] and o["completed_at"] >= today:
+            buckets.append("today")
+        for b in buckets:
+            res[b]["earnings"] += earn
+            res[b]["commission"] += comm
+            res[b]["trips"] += 1
+    return {"currency": fare["currency"], **res, "trips": res["total"]["trips"],
+            "commission_percent": fare["commission_percent"],
+            "promo_covered_by_service": bool(fare["promo_covered_by_service"])}
+
+
+# Эти два маршрута объявлены ДО общего /orders/{oid}/{action}, иначе тот перехватит их
+@app.post("/api/driver/orders/{oid}/decline")
+def driver_decline(oid: int, user=Depends(driver_user)):
+    """Водитель смахнул заказ из списка: он больше не вернётся к нему (order_declines, reason=skip).
+    Штрафного счётчика нет — он только у отказа уже ПРИНЯТОГО заказа (cancel)."""
+    with tx() as c:
+        o = one(c, "SELECT id, status FROM orders WHERE id=?", oid)
+        if not o:
+            raise err(404, "not_found", "Заказ не найден")
+        if o["status"] == "searching":
+            c.execute("INSERT OR IGNORE INTO order_declines (order_id, driver_id, reason, created_at) "
+                      "VALUES (?,?,'skip',?)", (oid, user["id"], now()))
+    return Response(status_code=204)
+
+
+@app.post("/api/driver/orders/{oid}/rate")
+def driver_rate_passenger(oid: int, body: RateIn, user=Depends(driver_user)):
+    """Оценка пассажира водителем после завершённой поездки (1–5)."""
+    with tx() as c:
+        fare = get_fare(c)
+        o = one(c, "SELECT * FROM orders WHERE id=? AND driver_id=?", oid, user["id"])
+        if not o:
+            raise err(404, "not_found", "Заказ не найден")
+        if o["status"] != "completed":
+            raise err(409, "cannot_rate", "Оценить можно только завершённую поездку")
+        if o["passenger_rating"] is not None:
+            raise err(409, "already_rated", "Вы уже оценили эту поездку")
+        c.execute("UPDATE orders SET passenger_rating=?, passenger_rating_comment=?, updated_at=? WHERE id=?",
+                  (body.rating, body.comment[:255], now(), oid))
+        c.execute("UPDATE users SET rating_sum = rating_sum + ?, rating_count = rating_count + 1 WHERE id=?",
+                  (body.rating, o["passenger_id"]))
+        o = one(c, "SELECT * FROM orders WHERE id=?", oid)
+        return {**order_out(c, o, fare), "passenger": passenger_block(c, o)}
+
+
 _NEXT = {  # действие -> (из статуса, в статус, колонка с временем)
     "arrived": ("accepted", "arrived", "arrived_at"),
     "start": ("arrived", "in_progress", "started_at"),
@@ -1374,14 +1905,20 @@ _NEXT = {  # действие -> (из статуса, в статус, коло
 }
 
 
+def too_far(detail, dist):
+    return HTTPException(409, {"error": "too_far", "detail": detail, "distance_m": int(dist)})
+
+
 @app.post("/api/driver/orders/{oid}/{action}")
 def driver_action(oid: int, action: str, user=Depends(driver_user)):
     """accept -> arrived («на месте») -> start («поехали») -> complete; cancel — отказаться до начала поездки."""
     if action not in ("accept", "arrived", "start", "complete", "cancel"):
         raise err(404, "not_found", "Неизвестное действие")
+    notes = []
     with tx() as c:
         fare = get_fare(c)
         t = now()
+        test = is_test_phone(user["phone"])  # тестовые аккаунты Google Play не проверяем по геолокации
 
         if action == "accept":
             d = one(c, "SELECT * FROM drivers WHERE user_id=?", user["id"])
@@ -1396,13 +1933,27 @@ def driver_action(oid: int, action: str, user=Depends(driver_user)):
             if o["passenger_id"] == user["id"]:
                 raise err(400, "own_order", "Нельзя принять собственный заказ")
             pp = one(c, "SELECT phone FROM users WHERE id=?", o["passenger_id"])
-            if is_test_phone(pp["phone"]) != is_test_phone(user["phone"]):
+            if is_test_phone(pp["phone"]) != test:
                 raise err(409, "order_unavailable", "Заказ уже недоступен")
+            if one(c, "SELECT 1 AS x FROM order_declines WHERE order_id=? AND driver_id=?", oid, user["id"]):
+                raise err(409, "order_unavailable", "Вы отказались от этого заказа")
+            tf = one(c, "SELECT seats FROM tariffs WHERE code=?", o["tariff_code"])
+            if not order_fits_driver(o, tf["seats"] if tf else None, d, driver_class(c, d), tariff_sort_map(c), test):
+                raise err(403, "wrong_class", "Этот заказ не для вашего класса автомобиля")
+            if not test:
+                dist = fresh_dist_m(d, o["pickup_lat"], o["pickup_lng"], t)
+                if dist is None:
+                    raise err(409, "no_location", "Не удаётся определить ваше местоположение. Проверьте GPS и интернет")
+                if dist > AVAILABLE_RADIUS_KM * 1000:
+                    raise err(409, "too_far_from_pickup", "Заказ слишком далеко от вас")
             try:
                 c.execute("UPDATE orders SET driver_id=?, status='accepted', accepted_at=?, updated_at=? WHERE id=?",
                           (user["id"], t, t, oid))
             except sqlite3.IntegrityError:
                 raise err(409, "driver_busy", "Сначала завершите текущий заказ")
+            car = f"{d['car_brand']} {d['car_model']}".strip()
+            notes.append(note(o["passenger_id"], "Водитель найден",
+                              f"{car} {d['plate_number']}".strip() or "Водитель едет к вам", oid, "order_accepted"))
         else:
             o = one(c, "SELECT * FROM orders WHERE id=? AND driver_id=?", oid, user["id"])
             if not o:
@@ -1410,22 +1961,46 @@ def driver_action(oid: int, action: str, user=Depends(driver_user)):
             if action == "cancel":
                 if o["status"] not in ("accepted", "arrived"):
                     raise err(409, "cannot_cancel", "Отказаться можно, пока поездка не началась")
-                # Заказ возвращается в поиск
+                # Заказ возвращается в поиск, но этому водителю больше не показывается (order_declines)
                 c.execute(
                     "UPDATE orders SET driver_id=NULL, status='searching', accepted_at=NULL, arrived_at=NULL, "
                     "search_started_at=?, updated_at=? WHERE id=?", (t, t, oid))
+                c.execute("INSERT OR IGNORE INTO order_declines (order_id, driver_id, reason, created_at) "
+                          "VALUES (?,?,'cancel',?)", (oid, user["id"], t))
+                c.execute("UPDATE drivers SET declines_count = declines_count + 1 WHERE user_id=?", (user["id"],))
+                notes.append(note(o["passenger_id"], "Водитель отказался от заказа", "Ищем другого водителя",
+                                  oid, "order_searching"))
+                notes += notify_new_order(c, one(c, "SELECT * FROM orders WHERE id=?", oid))
             else:
                 src, dst, stamp = _NEXT[action]
                 if o["status"] != src:
                     raise err(409, "invalid_state", f"Нельзя выполнить действие в статусе «{o['status']}»")
+                if not test and action in ("arrived", "complete"):
+                    d = one(c, "SELECT lat, lng, location_at FROM drivers WHERE user_id=?", user["id"])
+                    if action == "arrived":  # строго: нужны свежие координаты и ≤ ARRIVE_RADIUS_M до точки посадки
+                        dist = fresh_dist_m(d, o["pickup_lat"], o["pickup_lng"], t)
+                        if dist is None:
+                            raise err(409, "no_location", "Не удаётся определить ваше местоположение. Проверьте GPS и интернет")
+                        if dist > ARRIVE_RADIUS_M:
+                            raise too_far(f"Вы слишком далеко от точки посадки (≈{round(dist)} м). Подъедьте ближе", dist)
+                    else:  # мягко: без свежих координат разрешаем, но слишком далеко от точки высадки — нет
+                        dist = fresh_dist_m(d, o["dropoff_lat"], o["dropoff_lng"], t)
+                        if dist is not None and dist > COMPLETE_RADIUS_M:
+                            raise too_far(f"Вы слишком далеко от точки высадки (≈{round(dist)} м)", dist)
                 c.execute(f"UPDATE orders SET status=?, {stamp}=?, updated_at=? WHERE id=?", (dst, t, t, oid))
                 if dst == "completed":
+                    comm, earn = calc_earning(o["price"], o["discount"], fare)
+                    c.execute("UPDATE orders SET commission=?, driver_earning=? WHERE id=?", (comm, earn, oid))
                     c.execute("UPDATE drivers SET completed_orders = completed_orders + 1 WHERE user_id=?", (user["id"],))
                     if o["promo_code"]:  # промокод «сгорает» после поездки
                         c.execute("UPDATE user_promos SET used_at=? WHERE user_id=? AND code=? AND used_at IS NULL",
                                   (t, o["passenger_id"], o["promo_code"]))
+                title, text = PUSH_STATUS_TEXT[action]
+                notes.append(note(o["passenger_id"], title, text, oid, "order_" + dst))
         o = one(c, "SELECT * FROM orders WHERE id=?", oid)
-        return {**order_out(c, o, fare), "passenger": passenger_block(c, o)}
+        result = {**order_out(c, o, fare), "passenger": passenger_block(c, o)}
+    push_notes(notes)
+    return result
 
 
 # ============================================================
@@ -1487,8 +2062,40 @@ def admin_stats(_=Depends(admin_auth)):
             "docs_pending": n("SELECT COUNT(*) FROM drivers WHERE status='on_review'"),
             "users_today": n("SELECT COUNT(*) FROM users WHERE created_at>=?", s),
             "users_total": n("SELECT COUNT(*) FROM users"),
+            "codes_active": n("SELECT COUNT(*) FROM login_codes WHERE consumed=0 AND expires_at>? AND attempts<?",
+                              now(), OTP_MAX_ATTEMPTS),
             "currency": get_fare(c)["currency"],
         }
+
+
+# ---------- коды входа и регистрации ----------
+@app.get("/admin/api/codes", include_in_schema=False)
+def admin_codes(q: str = "", limit: int = Query(100, ge=1, le=300), _=Depends(admin_auth)):
+    """Отправленные коды (новые первыми). Открытый код виден, пока не стёрт (CODE_PLAIN_KEEP_S) и если STORE_PLAIN_CODES=1."""
+    t = now()
+    flt = re.sub(r"[^\d+]", "", q)
+    sql, params = "SELECT * FROM login_codes", []
+    if flt:
+        sql += " WHERE phone LIKE ?"
+        params.append(f"%{flt}%")
+    with tx(False) as c:
+        rows = many(c, sql + " ORDER BY id DESC LIMIT ?", *params, limit)
+    out = []
+    for r in rows:
+        if r["consumed"]:
+            st = "used"
+        elif r["expires_at"] <= t:
+            st = "expired"
+        elif r["attempts"] >= OTP_MAX_ATTEMPTS:
+            st = "locked"
+        else:
+            st = "active"
+        out.append({
+            "id": r["id"], "phone": r["phone"], "code": r["code_plain"] or None, "kind": r["kind"],
+            "status": st, "attempts": r["attempts"], "created_at": iso(r["created_at"]),
+            "expires_at": iso(r["expires_at"]), "fixed": DEMO_MODE or fixed_code(r["phone"]) is not None,
+        })
+    return out
 
 
 # ---------- заказы ----------
@@ -1535,17 +2142,23 @@ def admin_orders(status: str = "", q: str = "", limit: int = Query(50, ge=1, le=
     return {"total": total, "items": items}
 
 
+
 @app.post("/admin/api/orders/{oid}/cancel", include_in_schema=False)
 def admin_cancel_order(oid: int, _=Depends(admin_auth)):
     t = now()
+    notes = []
     with tx() as c:
-        o = one(c, "SELECT status FROM orders WHERE id=?", oid)
+        o = one(c, "SELECT * FROM orders WHERE id=?", oid)
         if not o:
             raise err(404, "not_found", "Заказ не найден")
         if o["status"] not in ACTIVE:
             raise err(409, "cannot_cancel", "Заказ уже завершён или отменён")
         c.execute("UPDATE orders SET status='cancelled', cancelled_by='admin', cancelled_at=?, updated_at=? WHERE id=?",
                   (t, t, oid))
+        notes.append(note(o["passenger_id"], "Заказ отменён", "Заказ отменён администратором", oid, "order_cancelled"))
+        if o["driver_id"]:
+            notes.append(note(o["driver_id"], "Заказ отменён", "Заказ отменён администратором", oid, "order_cancelled"))
+    push_notes(notes)
     return {"ok": True}
 
 
@@ -1586,6 +2199,8 @@ class AdminUserIn(BaseModel):
     car_color: str = Field("", max_length=32)
     plate_number: str = Field("", max_length=16)
     approved: bool = False             # только для водителя: сразу подтвердить (без документов)
+    car_class: str = Field("", max_length=32)   # код тарифа водителя (prime / elite / grand)
+    seats: int = Field(0, ge=0, le=20)
 
 
 @app.post("/admin/api/users", include_in_schema=False)
@@ -1605,10 +2220,14 @@ def admin_create_user(body: AdminUserIn, _=Depends(admin_auth)):
         uid = cur.lastrowid
         if body.role == "driver":
             ensure_driver_row(c, uid)
+            cls = body.car_class.strip()
+            if cls and not one(c, "SELECT code FROM tariffs WHERE code=?", cls):
+                raise err(400, "tariff_not_found", "Такого тарифа нет")
             c.execute(
-                "UPDATE drivers SET car_brand=?, car_model=?, car_color=?, plate_number=?, status=? WHERE user_id=?",
+                "UPDATE drivers SET car_brand=?, car_model=?, car_color=?, plate_number=?, status=?, car_class=?, seats=? "
+                "WHERE user_id=?",
                 (body.car_brand.strip(), body.car_model.strip(), body.car_color.strip(), body.plate_number.strip(),
-                 "approved" if body.approved else "not_uploaded", uid))
+                 "approved" if body.approved else "not_uploaded", cls, body.seats, uid))
     return JSONResponse({"id": uid, "phone": phone}, status_code=201)
 
 
@@ -1645,6 +2264,8 @@ def admin_drivers(status: str = "", _=Depends(admin_auth)):
         "car": f"{d['car_brand']} {d['car_model']} {d['car_color']}".strip(), "plate_number": d["plate_number"],
         "rating": round(d["rating_sum"] / d["rating_count"], 2) if d["rating_count"] else None,
         "completed_orders": d["completed_orders"], "created_at": iso(d["created_at"]),
+        "car_class": d["car_class"], "seats": d["seats"], "declines_count": d["declines_count"],
+        "timeouts_count": d["timeouts_count"], "location_at": iso(d["location_at"]),
     } for d in rows]
 
 
@@ -1656,16 +2277,37 @@ def admin_driver(uid: int, _=Depends(admin_auth)):
         if not d:
             raise err(404, "not_found", "Водитель не найден")
         docs = many(c, "SELECT * FROM driver_docs WHERE user_id=? ORDER BY id", uid)
+        tariffs = many(c, "SELECT code, title FROM tariffs ORDER BY sort_order, rowid")
     return {
         "user_id": uid, "name": f"{d['first_name']} {d['last_name']}".strip(), "phone": d["phone"],
         "status": d["status"], "rejection_reason": d["rejection_reason"],
         "car": f"{d['car_brand']} {d['car_model']} {d['car_color']}".strip(), "plate_number": d["plate_number"],
+        "car_class": d["car_class"], "seats": d["seats"], "tariffs": tariffs,
+        "declines_count": d["declines_count"], "timeouts_count": d["timeouts_count"],
         "documents": [{
             "id": x["id"], "doc_type": x["doc_type"], "mode": x["mode"], "status": x["status"],
             "comment": x["comment"], "uploaded_at": iso(x["uploaded_at"]),
             "files": [k for k in ("pdf", "front", "back") if x[k]],
         } for x in docs],
     }
+
+
+class DriverCarAdminIn(BaseModel):
+    car_class: str = Field("", max_length=32)   # код тарифа (prime / elite / grand) или пусто = младший тариф
+    seats: int = Field(0, ge=0, le=20)          # 0 = не ограничивать по местам
+
+
+@app.put("/admin/api/drivers/{uid}/car", include_in_schema=False)
+def admin_set_driver_car(uid: int, body: DriverCarAdminIn, _=Depends(admin_auth)):
+    """Класс авто и число мест назначает админ (водитель сам не выбирает, иначе все выберут Grand)."""
+    code = body.car_class.strip()
+    with tx() as c:
+        if not one(c, "SELECT user_id FROM drivers WHERE user_id=?", uid):
+            raise err(404, "not_found", "Водитель не найден")
+        if code and not one(c, "SELECT code FROM tariffs WHERE code=?", code):
+            raise err(400, "tariff_not_found", "Такого тарифа нет")
+        c.execute("UPDATE drivers SET car_class=?, seats=? WHERE user_id=?", (code, body.seats, uid))
+    return {"ok": True}
 
 
 class ReviewIn(BaseModel):
@@ -1753,6 +2395,10 @@ def admin_save_fare(body: dict, _=Depends(admin_auth)):
             raise err(400, "validation_error", "Шаг округления не может быть меньше 1")
         if k.endswith("_ratio") and v <= 0:
             raise err(400, "validation_error", f"Поле {k}: должно быть больше 0")
+        if k == "commission_percent" and v > 100:
+            raise err(400, "validation_error", "Комиссия не может быть больше 100%")
+        if k == "promo_covered_by_service":
+            v = 1 if v else 0
         if k == "currency":
             v = v.strip()[:4] or default
         clean[k] = v
